@@ -210,7 +210,7 @@ concrete client for that client's own members.
 
 The router client no longer fetches a list of routers from
 `https://atc.tinfoil.sh/routers` and the document of each router that it
-tries from the router. It makes one request,
+tries from the router. It makes one request per candidate,
 `GET https://atc.tinfoil.sh/router-attestation?nonce={hex}`, and the endpoint
 picks a router, fetches that router's document for the client's nonce, and
 returns the document with the router's host in the `Tinfoil-Router-Host`
