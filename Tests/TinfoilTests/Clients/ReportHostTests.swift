@@ -84,18 +84,16 @@ final class ReportHostTests: XCTestCase {
         }
     }
 
-    /// Router discovery names each router that it tries, rejected or chosen.
+    /// Router discovery names each router that it tries, rejected or chosen,
+    /// by the host that the router attestation fetch named.
     func testDiscoveryNamesEachRouter() async throws {
         let attempts = Recorder<Attempt>()
         let network = FakeNetwork { url, _ in
-            switch url.host {
-            case "atc.tinfoil.sh": return #"["router-a.example","router-b.example"]"#
-            case "router-a.example": return FakeNetwork.document("reject", for: url)
-            default: return FakeNetwork.document("ok", for: url)
-            }
+            FakeNetwork.document(url.host == "router-a.example" ? "reject" : "ok", for: url)
         }
+        let endpoint = FakeRouterEndpoint(routers: ["router-a.example", "router-b.example"], network: network)
         let client = try await RouterHTTPClient(verifying: EnclaveConnection.router(
-            attestor: Attestor(verifier: FakeVerifier(), fetch: { try network.fetch($0) }, retryDelay: 0, shuffle: { $0 }),
+            attestor: Attestor(verifier: FakeVerifier(), fetch: { try network.fetch($0) }, retryDelay: 0, fetchRouterAttestation: endpoint.fetcher),
             transportMode: .tls,
             baseURL: nil,
             userCacheSecret: "test-secret",

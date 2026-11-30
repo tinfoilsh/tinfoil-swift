@@ -15,8 +15,13 @@ enum TinfoilConstants {
     /// `v` followed by this value.
     static let sdkVersion = "0.9.0-rc.7"
 
-    /// Lists the routers a client tries when no enclave is configured
-    internal static let routerListURL = URL(string: "https://atc.tinfoil.sh/routers")!
+    /// Serves a candidate router together with its attestation document, at
+    /// `router-attestation` under it, when no router source is configured
+    internal static let routerAttestationBaseURL = URL(string: "https://atc.tinfoil.sh")!
+
+    /// The response header that names the router whose document a router
+    /// attestation fetch returns
+    internal static let routerHostHeader = "Tinfoil-Router-Host"
 
     /// The largest attestation document that a client accepts, however it
     /// was obtained

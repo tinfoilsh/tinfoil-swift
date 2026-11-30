@@ -6,8 +6,8 @@ import Foundation
 struct Attestor: Sendable {
     typealias Fetch = @Sendable (URL) async throws -> Data
 
-    /// A router that discovery verified, and the host that it was fetched
-    /// from
+    /// A router that discovery verified, and the host that its router
+    /// attestation fetch named
     struct DiscoveredRouter: Sendable {
         let host: String
         let report: VerificationReport
@@ -21,15 +21,13 @@ struct Attestor: Sendable {
     private let verificationCheck: VerificationCheck?
     /// The caller's way of obtaining documents, in place of `fetch`
     private let fetchAttestation: AttestationFetcher?
-    /// The caller's way of obtaining the router list, in place of `fetch`
-    private let fetchRouterList: RouterListFetcher?
-    /// Orders the router list before discovery tries it
-    private let shuffle: @Sendable ([String]) -> [String]
+    /// How discovery obtains each candidate router and its document
+    private let fetchRouterAttestation: RouterAttestationFetcher
 
     /// - Parameters:
     ///   - retryDelay: Wait before the one retry of a failed fetch or
     ///     verification
-    ///   - discoveryTimeout: How long fetching the router list and trying
+    ///   - discoveryTimeout: How long fetching and verifying candidate
     ///     routers may take together before the fallback router is used
     ///   - now: The monotonic clock the discovery deadline is measured on, so
     ///     a change to the wall clock cannot move it.
@@ -37,10 +35,8 @@ struct Attestor: Sendable {
     ///     verifies.
     ///   - fetchAttestation: How documents are obtained; nil fetches them with
     ///     `fetch`, directly from each enclave.
-    ///   - fetchRouterList: How the router list is obtained; nil fetches
-    ///     Tinfoil's with `fetch`.
-    ///   - shuffle: Orders the router list; a uniformly random order by
-    ///     default, so that clients spread across routers.
+    ///   - fetchRouterAttestation: How discovery obtains each candidate
+    ///     router together with its document; Tinfoil's endpoint by default.
     init(
         verifier: any AttestationVerifier,
         fetch: @escaping Fetch = { try await DocumentFetcher().fetch($0) },
@@ -49,8 +45,7 @@ struct Attestor: Sendable {
         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
         verificationCheck: VerificationCheck? = nil,
         fetchAttestation: AttestationFetcher? = nil,
-        fetchRouterList: RouterListFetcher? = nil,
-        shuffle: @escaping @Sendable ([String]) -> [String] = { $0.shuffled() }
+        fetchRouterAttestation: RouterAttestationFetcher = .tinfoil
     ) {
         self.verifier = verifier
         self.fetch = fetch
@@ -59,8 +54,7 @@ struct Attestor: Sendable {
         self.now = now
         self.verificationCheck = verificationCheck
         self.fetchAttestation = fetchAttestation
-        self.fetchRouterList = fetchRouterList
-        self.shuffle = shuffle
+        self.fetchRouterAttestation = fetchRouterAttestation
     }
 
     /// Throws the configuration error that every verification against pin
@@ -91,67 +85,93 @@ struct Attestor: Sendable {
         return try accepted(verified, host: host)
     }
 
-    /// Returns the host and report of the first router of the list, in a
-    /// random order, that verifies against the router pin, trying each once,
-    /// or nil when none does. The caller then uses the fallback router, which
-    /// it verifies itself. A router list that cannot be fetched or read
-    /// leaves only the fallback, and so does reaching discoveryTimeout,
-    /// however many routers are left.
+    /// Returns the host and report of the first candidate router that
+    /// verifies against the router pin, or nil when none does. The caller
+    /// then uses the fallback router, which it verifies itself.
     ///
-    /// - Parameter onVerificationAttempt: Called with each router that is
-    ///   tried and the outcome of its attempt, the chosen router included. An
-    ///   attempt that the deadline or the caller cancelled is not reported.
-    func discoverRouter(onVerificationAttempt: VerificationCallback? = nil) async throws -> DiscoveredRouter? {
-        let discovered = await firstVerifiedRouter(pin: TinfoilConstants.routerPin, onVerificationAttempt: onVerificationAttempt)
+    /// Each candidate comes from `fetchRouterAttestation` with a fresh nonce
+    /// and the hosts that discovery has rejected so far, and its document is
+    /// verified against that nonce as the document of the host that the
+    /// fetch named, once, without a retry. A rejected candidate is excluded
+    /// from the next fetch. A fetch that fails in any way ends discovery with
+    /// the fallback, as does reaching discoveryTimeout, which bounds every
+    /// fetch and verification together. The caller's cancellation is thrown,
+    /// rather than falling back.
+    ///
+    /// - Parameters:
+    ///   - requiresHPKEKey: Whether a candidate is rejected when its verified
+    ///     facts endorse no usable HPKE key, as one for EHBP is.
+    ///   - onVerificationAttempt: Called with each candidate that is verified
+    ///     and the outcome of its attempt, the chosen router included. An
+    ///     attempt that the deadline or the caller cancelled is not reported.
+    func discoverRouter(
+        requiresHPKEKey: Bool = false,
+        onVerificationAttempt: VerificationCallback? = nil
+    ) async throws -> DiscoveredRouter? {
+        let discovered = await firstVerifiedRouter(
+            pin: TinfoilConstants.routerPin,
+            requiresHPKEKey: requiresHPKEKey,
+            onVerificationAttempt: onVerificationAttempt
+        )
         try Task.checkCancellation()
         return discovered
     }
 
-    /// The first discovered router that verifies before discoveryTimeout, or
-    /// nil. Reaching the deadline cancels the fetch in flight, and discovery
+    /// The first candidate that verifies before discoveryTimeout, or nil.
+    /// Reaching the deadline cancels the fetch in flight, and discovery
     /// returns then even if a caller's fetcher ignores the cancellation.
-    private func firstVerifiedRouter(pin: Pin, onVerificationAttempt: VerificationCallback?) async -> DiscoveredRouter? {
+    private func firstVerifiedRouter(
+        pin: Pin,
+        requiresHPKEKey: Bool,
+        onVerificationAttempt: VerificationCallback?
+    ) async -> DiscoveredRouter? {
         let deadline = now().advanced(by: .seconds(discoveryTimeout))
         let discovered = try? await untilDeadline(discoveryTimeout) { () -> DiscoveredRouter? in
-            for router in await discoveredRouters() {
-                // The deadline can pass before the timer cancels this task,
-                // as when a probe's own timeout ends with it.
-                guard !Task.isCancelled, now() < deadline else {
+            var excluded: [String] = []
+            // The deadline can pass before the timer cancels this task, as
+            // when a fetch's own timeout ends with it.
+            while !Task.isCancelled, now() < deadline {
+                let nonce = verifier.newNonce()
+                guard let candidate = try? await fetchRouterAttestation(nonce: nonce, exclude: excluded) else {
                     return nil
                 }
+                let (host, document) = candidate
                 // This runs in a task of its own, outside any actor, so the
                 // callback can call the client. Once the deadline or the
-                // caller has cancelled discovery, a router that is still
-                // finishing is abandoned, not tried, so it isn't reported.
-                do {
-                    let verified = try await attestOnce(host: router, relay: nil, pin: pin)
-                    guard !Task.isCancelled else {
-                        return nil
-                    }
-                    onVerificationAttempt?(router, .success(verified))
-                    return DiscoveredRouter(host: router, report: verified)
-                } catch let error as TinfoilError {
-                    guard !Task.isCancelled else {
-                        return nil
-                    }
-                    onVerificationAttempt?(router, .failure(error))
-                } catch {
-                    // A cancelled attempt has no outcome to report.
+                // caller has cancelled discovery, a candidate that is still
+                // being fetched is abandoned, not verified, so it isn't
+                // reported.
+                guard !Task.isCancelled else {
+                    return nil
                 }
+                do {
+                    let verified = try verifyCandidate(document: document, nonce: nonce, host: host, pin: pin, requiresHPKEKey: requiresHPKEKey)
+                    onVerificationAttempt?(host, .success(verified))
+                    return DiscoveredRouter(host: host, report: verified)
+                } catch let error as TinfoilError {
+                    onVerificationAttempt?(host, .failure(error))
+                }
+                excluded.append(host)
             }
             return nil
         }
         return discovered ?? nil
     }
 
-    private func attestOnce(host: String, relay: String?, pin: Pin) async throws -> VerificationReport {
-        try accepted(await verifyOnce(host: host, relay: relay, pin: pin), host: host)
+    /// Verifies document, which a router attestation fetch returned for
+    /// nonce, as the document of host, with the steps that every attempt
+    /// runs: the verifier, the verification check, and, when
+    /// requiresHPKEKey, the HPKE key that EHBP seals to.
+    private func verifyCandidate(document: Data, nonce: Data, host: String, pin: Pin, requiresHPKEKey: Bool) throws -> VerificationReport {
+        let verified = try accepted(verify(document: document, nonce: nonce, host: host, pin: pin), host: host)
+        // A document without the key that the transport binds to can't
+        // carry requests, so the candidate is rejected.
+        if requiresHPKEKey {
+            _ = try EHBPVerifiedEndpoint.publicKey(hex: verified.passedFacts().hpkePublicKey)
+        }
+        return verified
     }
 
-    /// Every attempt runs the verifier here, so this is where its report,
-    /// and the report that a rejection carries, gets the host that was
-    /// contacted: the verifier, and the bridge under it, know only the
-    /// document.
     private func verifyOnce(host: String, relay: String?, pin: Pin) async throws -> VerificationReport {
         let nonce = verifier.newNonce()
         let document: Data
@@ -160,6 +180,14 @@ struct Attestor: Sendable {
         } else {
             document = try await fetch(verifier.attestationURL(host: host, relay: relay, nonce: nonce))
         }
+        return try verify(document: document, nonce: nonce, host: host, pin: pin)
+    }
+
+    /// Runs the verifier on document, fetched for host with nonce. Every
+    /// attempt runs the verifier here, so this is where its report, and the
+    /// report that a rejection carries, gets the host that was contacted: the
+    /// verifier, and the bridge under it, know only the document.
+    private func verify(document: Data, nonce: Data, host: String, pin: Pin) throws -> VerificationReport {
         do {
             return try verifier.verify(document: document, nonce: nonce, pin: pin).withHost(host)
         } catch let error as TinfoilError {
@@ -168,7 +196,7 @@ struct Attestor: Sendable {
     }
 
     /// A rejection is a decision about this evidence, so callers check it
-    /// outside any retry; during discovery the next router is tried instead.
+    /// outside any retry; during discovery the router is excluded instead.
     /// The check sees only the verified facts, never a report.
     private func accepted(_ report: VerificationReport, host: String) throws -> VerificationReport {
         let facts = try report.passedFacts()
@@ -181,20 +209,6 @@ struct Attestor: Sendable {
             throw TinfoilError.attestation("verification check rejected \(host): \(error)")
         }
         return report
-    }
-
-    /// The router list, in the order that discovery tries it. The list is
-    /// untrusted: each entry is only a host to try, and is verified like any
-    /// other. A list that can't be obtained or read, for any reason, is
-    /// empty.
-    private func discoveredRouters() async -> [String] {
-        let list: [String]?
-        if let fetchRouterList {
-            list = try? await fetchRouterList.fetch()
-        } else {
-            list = try? await RouterListFetcher.parseRouterList(fetch(TinfoilConstants.routerListURL))
-        }
-        return shuffle(list ?? [])
     }
 }
 

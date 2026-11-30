@@ -1,5 +1,9 @@
 import Foundation
 
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
 /// Obtains the attestation document of an enclave for a challenge nonce, in
 /// place of the client's direct fetch from the enclave. Create one with
 /// `AttestationFetcher.relay(_:)`, which fetches through a relay on another
@@ -10,9 +14,11 @@ import Foundation
 /// verification fail, but it can't make an enclave pass that wouldn't pass
 /// otherwise.
 ///
-/// A client uses its fetcher for every verification: when it is created,
-/// whenever it verifies again after an expiry or a key rotation, and, on the
-/// router route, for each router that discovery tries and for the fallback.
+/// A client uses its fetcher for every verification that fetches a document:
+/// when it is created, whenever it verifies again after an expiry or a key
+/// rotation, and, on the router route, for the fallback. On the router route,
+/// the documents of the candidates that discovery tries come from the router
+/// attestation fetch instead (see `RouterAttestationFetcher`).
 public struct AttestationFetcher: Sendable {
     /// Fetches the document of `host`, a host with an optional port, for
     /// `nonce`, the fresh challenge that the document must answer
@@ -104,70 +110,186 @@ public struct AttestationFetcher: Sendable {
     }
 }
 
-/// Obtains the candidate routers for router discovery, in place of the
-/// client's fetch from `https://atc.tinfoil.sh/routers`. Create one with
-/// `RouterListFetcher.relay(_:)` or with `init(_:)` and a closure of your own.
+/// Obtains a candidate router for router discovery together with that
+/// router's attestation document, in place of the client's fetch from
+/// `https://atc.tinfoil.sh/router-attestation`. Create one with
+/// `RouterAttestationFetcher.relay(_:)`, which fetches through a relay on
+/// another origin, or with `init(_:)` and a closure of your own.
 ///
-/// The list is not trusted to make a router pass: it only proposes hosts, and
-/// discovery verifies each one before it uses it, tries them in a random order
-/// for at most 30 seconds in all, and falls back to `inference.tinfoil.sh`
-/// when none passes. Any error counts as an empty list.
+/// Discovery calls it with a fresh challenge nonce for each candidate, and
+/// with the hosts that it has rejected so far, in the order that it rejected
+/// them. It returns the host, with an optional port, of a router that those
+/// hosts don't include, and that router's document for the nonce. Discovery
+/// verifies the document against the nonce as the document of that host, so
+/// the fetcher only proposes a candidate: it can make verification fail, but
+/// it can't make a router pass that wouldn't pass otherwise. A router that
+/// fails verification is excluded from the next call. An error, a host that
+/// isn't a host with an optional port, a host that was excluded, or a
+/// document over 32 MiB ends discovery with the fallback,
+/// `inference.tinfoil.sh`, and is not reported. The fallback, and the chosen
+/// router whenever the client verifies it again, are verified through the
+/// client's `fetchAttestation`, or directly, never through this fetcher.
 ///
-/// An attestation document doesn't name the host that serves it, so the list
-/// source is trusted not to name a host that would relay another router's
-/// attestation: with EHBP, such a host would receive the request headers,
-/// including the API key, although not the sealed bodies.
-public struct RouterListFetcher: Sendable {
-    typealias Fetch = @Sendable () async throws -> [String]
+/// An attestation document doesn't name the host that serves it, so the
+/// fetcher is trusted not to pair a host with another router's document: with
+/// EHBP, such a host would receive the request headers, including the API
+/// key, although not the sealed bodies. With TLS, it could only pass the
+/// connection through to the router that the document attests.
+public struct RouterAttestationFetcher: Sendable {
+    /// Fetches a router other than the hosts in `exclude`, and its document
+    /// for `nonce`
+    typealias Fetch = @Sendable (_ nonce: Data, _ exclude: [String]) async throws -> (host: String, document: Data)
+    /// A GET that returns the body and the response of a `2xx` reply
+    typealias Get = @Sendable (URL) async throws -> (body: Data, response: HTTPURLResponse)
 
     let fetch: Fetch
     /// The relay's URL, checked when a client is created; nil for a closure
+    /// and for Tinfoil's endpoint
     let relayURL: URL?
 
-    /// A fetcher that calls `fetch` for the list of router hosts. An error
-    /// that it throws counts as an empty list, even when the list is partial.
-    public init(_ fetch: @escaping @Sendable () async throws -> [String]) {
+    /// A fetcher that calls `fetch` with the challenge nonce that the
+    /// document must answer and the hosts that discovery has excluded, and
+    /// returns a router's host, with an optional port, and the bytes of that
+    /// router's document for the nonce.
+    ///
+    /// The task that runs it is cancelled when the caller of the client's
+    /// initializer is cancelled, after 30 seconds, and when discovery's own
+    /// 30 seconds pass; discovery doesn't wait for it after that. Any error
+    /// that it throws ends discovery with the fallback.
+    public init(_ fetch: @escaping @Sendable (_ nonce: Data, _ exclude: [String]) async throws -> (host: String, document: Data)) {
         self.fetch = fetch
         self.relayURL = nil
     }
 
-    private init(relayURL: URL, fetch: @escaping Fetch) {
+    private init(relayURL: URL?, fetch: @escaping Fetch) {
         self.fetch = fetch
         self.relayURL = relayURL
     }
 
-    /// A fetcher that fetches the list through a relay, such as an endpoint
-    /// on the application's own origin that forwards the request to
-    /// `https://atc.tinfoil.sh/routers`.
+    /// A fetcher that fetches candidate routers through a relay, such as an
+    /// endpoint on the application's own origin that forwards each request
+    /// to `https://atc.tinfoil.sh/router-attestation` with the same query,
+    /// and returns the status, the body and the `Tinfoil-Router-Host` header
+    /// unchanged.
     ///
-    /// It sends `GET {url}/routers` and reads the response as a direct fetch's:
-    /// a JSON array of host strings of at most 32 MiB, fetched with no
-    /// redirect to a URL that isn't HTTPS.
+    /// It sends `GET {url}/router-attestation?nonce={nonce}&exclude={hosts}`,
+    /// where `nonce` is the challenge in lowercase hex and `hosts` are the
+    /// excluded hosts, each encoded as a query value and joined by commas,
+    /// with `exclude` left out when there are none. It sends the SDK identity
+    /// headers that a direct fetch sends, and nothing that identifies the
+    /// caller. It takes a `2xx` response's body as the document and its
+    /// `Tinfoil-Router-Host` header as the router's host, and applies the
+    /// bounds of a direct fetch: 30 seconds, 32 MiB, and no redirect to a URL
+    /// that isn't HTTPS.
     ///
     /// - Parameter url: The relay's base URL, under the rules of
-    ///   `AttestationFetcher.relay(_:)`.
-    public static func relay(_ url: URL) -> RouterListFetcher {
-        relay(url, get: { try await DocumentFetcher().fetch($0, allowingLoopbackHTTP: true) })
+    ///   `AttestationFetcher.relay(_:)`. It is refused when a client is
+    ///   created, before any network I/O, if it breaks them.
+    public static func relay(_ url: URL) -> RouterAttestationFetcher {
+        relay(url, get: { try await DocumentFetcher().fetchResponse($0, allowingLoopbackHTTP: true) })
     }
 
     /// `relay(_:)` with the GET that it sends through, for tests
-    static func relay(_ url: URL, get: @escaping @Sendable (URL) async throws -> Data) -> RouterListFetcher {
-        RouterListFetcher(relayURL: url) {
-            guard let listURL = URL(string: joined(url, path: "routers")) else {
-                throw TinfoilError.configuration("cannot form a router list relay URL under \(url.absoluteString)")
-            }
-            return try parseRouterList(await get(listURL))
+    static func relay(_ url: URL, get: @escaping Get) -> RouterAttestationFetcher {
+        RouterAttestationFetcher(relayURL: url, fetch: endpoint(url, get: get))
+    }
+
+    /// Tinfoil's endpoint, which discovery uses when the caller sets no
+    /// fetcher
+    static let tinfoil = tinfoil(get: { try await DocumentFetcher().fetchResponse($0) })
+
+    /// Tinfoil's endpoint, fetched with get, for tests
+    static func tinfoil(get: @escaping Get) -> RouterAttestationFetcher {
+        RouterAttestationFetcher(relayURL: nil, fetch: endpoint(TinfoilConstants.routerAttestationBaseURL, get: get))
+    }
+
+    /// Fetches from a router attestation endpoint at base: Tinfoil's, or a
+    /// relay that serves the same response.
+    private static func endpoint(_ base: URL, get: @escaping Get) -> Fetch {
+        { nonce, exclude in
+            let (document, response) = try await get(routerAttestationURL(base, nonce: nonce, exclude: exclude))
+            return (try routerHost(of: response), document)
         }
     }
 
-    /// The hosts of a router list response: a JSON array of strings
-    static func parseRouterList(_ data: Data) throws -> [String] {
-        do {
-            return try JSONDecoder().decode([String].self, from: data)
-        } catch {
-            throw TinfoilError.network("the router list is not a JSON array of strings")
+    /// `{base}/router-attestation?nonce={hex}[&exclude={hosts}]`
+    static func routerAttestationURL(_ base: URL, nonce: Data, exclude: [String]) throws -> URL {
+        var query = "nonce=" + nonce.map { String(format: "%02x", $0) }.joined()
+        if !exclude.isEmpty {
+            let escaped = exclude.map { $0.addingPercentEncoding(withAllowedCharacters: .queryValueUnreserved) }
+            guard escaped.allSatisfy({ $0 != nil }) else {
+                throw TinfoilError.configuration("cannot encode the excluded router hosts \(exclude)")
+            }
+            query += "&exclude=" + escaped.compactMap { $0 }.joined(separator: ",")
         }
+        guard let url = URL(string: joined(base, path: "router-attestation") + "?" + query) else {
+            throw TinfoilError.configuration("cannot form a router attestation URL under \(base.absoluteString)")
+        }
+        return url
     }
+
+    /// The router that a router attestation response names in its
+    /// `Tinfoil-Router-Host` header. A missing header, or one that isn't a
+    /// host with an optional port, is a network error, as a response that
+    /// can't be used is.
+    static func routerHost(of response: HTTPURLResponse) throws -> String {
+        guard let host = response.value(forHTTPHeaderField: TinfoilConstants.routerHostHeader), !host.isEmpty else {
+            throw TinfoilError.network("the router attestation response names no router: missing \(TinfoilConstants.routerHostHeader) header")
+        }
+        guard isHostWithOptionalPort(host) else {
+            throw TinfoilError.network("the router attestation response names an invalid router host \"\(host)\"")
+        }
+        return host
+    }
+
+    /// Fetches a candidate through the closure, bounded to timeout seconds,
+    /// and checks what it returns: a host with an optional port that
+    /// `exclude` doesn't name, compared without regard to case, and a
+    /// document of at most 32 MiB. A cancellation passes through as
+    /// `CancellationError`; discovery treats any other error as a failed
+    /// fetch.
+    func callAsFunction(nonce: Data, exclude: [String], timeout: TimeInterval = 30) async throws -> (host: String, document: Data) {
+        let fetched: (host: String, document: Data)?
+        do {
+            fetched = try await untilDeadline(timeout, { try await fetch(nonce, exclude) })
+        } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            throw error
+        }
+        guard let fetched else {
+            throw TinfoilError.network("fetching a router's attestation timed out after \(Int(timeout)) seconds")
+        }
+        let (host, document) = fetched
+        guard isHostWithOptionalPort(host) else {
+            throw TinfoilError.network("the router attestation fetch named an invalid router host \"\(host)\"")
+        }
+        guard !exclude.contains(where: { $0.caseInsensitiveCompare(host) == .orderedSame }) else {
+            throw TinfoilError.network("the router attestation fetch named \(host), which discovery excluded")
+        }
+        guard document.count <= TinfoilConstants.maximumDocumentBytes else {
+            throw TinfoilError.network("the router attestation document exceeds \(TinfoilConstants.maximumDocumentBytes) bytes")
+        }
+        return (host, document)
+    }
+}
+
+/// Whether host is a host name or IP address, with an optional port, that
+/// forms an `https` origin with nothing else: no scheme, user information,
+/// path, query or fragment.
+func isHostWithOptionalPort(_ host: String) -> Bool {
+    guard !host.isEmpty,
+          let components = URLComponents(string: "https://" + host),
+          let name = components.percentEncodedHost, !name.isEmpty,
+          components.user == nil, components.password == nil,
+          components.percentEncodedPath.isEmpty, components.query == nil, components.fragment == nil
+    else {
+        return false
+    }
+    // The host must be written exactly as it parses, so that nothing that
+    // the parser dropped or normalized changes which origin it names.
+    return name + (components.port.map { ":\($0)" } ?? "") == host
 }
 
 /// `path` joined under `base`'s path, with the same result whether or not

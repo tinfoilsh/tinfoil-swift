@@ -22,9 +22,7 @@ final class EnclaveHandleTests: XCTestCase {
     }
 
     private func approving() -> FakeNetwork {
-        FakeNetwork { url, _ in
-            url.host == "atc.tinfoil.sh" ? #"["router-a.example"]"# : FakeNetwork.document("ok", for: url)
-        }
+        FakeNetwork { url, _ in FakeNetwork.document("ok", for: url) }
     }
 
     func testVerifiesTheConfiguredEnclave() async throws {

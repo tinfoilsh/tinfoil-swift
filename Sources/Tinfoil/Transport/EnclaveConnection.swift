@@ -59,9 +59,12 @@ final class EnclaveConnection: Sendable {
             try validateBaseURL(baseURL, transportMode: transportMode)
         }
         let secret = try UserCacheSecret.resolve(explicit: userCacheSecret, process: processSecret)
-        // Discovery reports each router that it tries, the chosen one
-        // included.
-        let discovered = try await attestor.discoverRouter(onVerificationAttempt: onVerificationAttempt)
+        // Discovery reports each router that it verifies, the chosen one
+        // included, and rejects one whose keys the transport can't use.
+        let discovered = try await attestor.discoverRouter(
+            requiresHPKEKey: transportMode == .ehbp,
+            onVerificationAttempt: onVerificationAttempt
+        )
         return try EnclaveConnection(
             handle: EnclaveHandle(
                 enclave: discovered?.host ?? TinfoilConstants.fallbackEnclave,
