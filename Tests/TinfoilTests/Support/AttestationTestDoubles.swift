@@ -98,9 +98,17 @@ final class FakeNetwork: @unchecked Sendable {
 
     /// A document with the given verdict, bound to the nonce in url.
     static func document(_ verdict: String, for url: URL) -> String {
-        let nonce = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-            .queryItems?.first { $0.name == "nonce" }?.value ?? ""
-        return "\(verdict):\(nonce)"
+        "\(verdict):\(nonce(url))"
+    }
+
+    /// The `nonce` parameter of url, or "" without one
+    static func nonce(_ url: URL) -> String {
+        query(url, "nonce") ?? ""
+    }
+
+    /// The decoded value of the query parameter name of url
+    static func query(_ url: URL, _ name: String) -> String? {
+        URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == name }?.value
     }
 }
 
@@ -133,12 +141,12 @@ final class FakeRouterEndpoint: @unchecked Sendable {
     /// The `exclude` parameter of each request, split at its commas, and
     /// empty when the request had none
     var exclusions: [[String]] {
-        requests.map { Self.query($0, "exclude").map { $0.split(separator: ",").map(String.init) } ?? [] }
+        requests.map(Self.excluded)
     }
 
     /// The `nonce` parameter of each request
     var nonces: [String] {
-        requests.map { Self.query($0, "nonce") ?? "" }
+        requests.map(FakeNetwork.nonce)
     }
 
     /// Discovery's default source, Tinfoil's endpoint, served by this stand-in
@@ -151,12 +159,11 @@ final class FakeRouterEndpoint: @unchecked Sendable {
         if hanging {
             try await Task.sleep(nanoseconds: 60_000_000_000)
         }
-        let excluded = Self.query(url, "exclude").map { $0.split(separator: ",").map(String.init) } ?? []
+        let excluded = Self.excluded(url)
         guard let router = routers.first(where: { !excluded.contains($0) }) else {
             throw TinfoilError.network("HTTP GET \(url.absoluteString): 503 Service Unavailable", status: 503)
         }
-        let nonce = Self.query(url, "nonce") ?? ""
-        let document = try network.fetch(URL(string: "https://\(router)/.well-known/tinfoil-attestation?nonce=\(nonce)")!)
+        let document = try network.fetch(URL(string: "https://\(router)/.well-known/tinfoil-attestation?nonce=\(FakeNetwork.nonce(url))")!)
         let response = HTTPURLResponse(
             url: url,
             statusCode: 200,
@@ -166,9 +173,9 @@ final class FakeRouterEndpoint: @unchecked Sendable {
         return (document, response)
     }
 
-    /// The decoded value of the query parameter name of url
-    private static func query(_ url: URL, _ name: String) -> String? {
-        URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == name }?.value
+    /// The hosts in the `exclude` parameter of url, split at its commas
+    private static func excluded(_ url: URL) -> [String] {
+        FakeNetwork.query(url, "exclude").map { $0.split(separator: ",").map(String.init) } ?? []
     }
 }
 

@@ -3,15 +3,12 @@ import Foundation
 @testable import Tinfoil
 
 final class AttestorTests: XCTestCase {
-    /// - Parameter hanging: Hosts whose fetches are recorded and then never
-    ///   answer, until they are cancelled.
     /// - Parameter fetchRouterAttestation: Discovery's router source; one
     ///   that serves no router unless a test discovers.
     private func attestor(
         _ verifier: FakeVerifier,
         _ network: FakeNetwork,
         retryDelay: TimeInterval = 0,
-        hanging: Set<String> = [],
         discoveryTimeout: TimeInterval = 30,
         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
         verificationCheck: VerificationCheck? = nil,
@@ -20,13 +17,7 @@ final class AttestorTests: XCTestCase {
     ) -> Attestor {
         Attestor(
             verifier: verifier,
-            fetch: { url in
-                let reply = try network.fetch(url)
-                if hanging.contains(url.host ?? "") {
-                    try await Task.sleep(nanoseconds: 60_000_000_000)
-                }
-                return reply
-            },
+            fetch: { try network.fetch($0) },
             retryDelay: retryDelay,
             discoveryTimeout: discoveryTimeout,
             now: now,
