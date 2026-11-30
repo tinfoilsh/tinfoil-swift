@@ -18,6 +18,10 @@ enum TinfoilConstants {
     /// Lists the routers a client tries when no enclave is configured
     internal static let routerListURL = URL(string: "https://atc.tinfoil.sh/routers")!
 
+    /// The largest attestation document that a client accepts, however it
+    /// was obtained
+    internal static let maximumDocumentBytes = 32 << 20
+
     /// Router used when no discovered router verifies
     internal static let fallbackEnclave = "inference.tinfoil.sh"
 
