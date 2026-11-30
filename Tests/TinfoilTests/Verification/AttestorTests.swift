@@ -357,6 +357,48 @@ final class AttestorTests: XCTestCase {
         XCTAssertTrue(reported.values.isEmpty, "A router that discovery abandoned is not reported: \(reported.values)")
     }
 
+    /// Stands in for a verifier whose appraisal outlasts discovery's
+    /// deadline, signalling when it returns
+    private final class SlowVerifier: AttestationVerifier, @unchecked Sendable {
+        let inner = FakeVerifier()
+        let returned: XCTestExpectation
+
+        init(returned: XCTestExpectation) {
+            self.returned = returned
+        }
+
+        func newNonce() -> Data { inner.newNonce() }
+        func attestationURL(host: String, relay: String?, nonce: Data) throws -> URL {
+            try inner.attestationURL(host: host, relay: relay, nonce: nonce)
+        }
+        func checkPinVerifiability(_ pin: Pin) throws {}
+        func verify(document: Data, nonce: Data, pin: Pin) throws -> VerificationReport {
+            defer { returned.fulfill() }
+            Thread.sleep(forTimeInterval: 0.5)
+            return try inner.verify(document: document, nonce: nonce, pin: pin)
+        }
+    }
+
+    func testARouterAbandonedDuringItsVerificationIsNotReported() async throws {
+        let returned = expectation(description: "the verification returned")
+        let reported = Recorder<String>()
+        let network = routers()
+        let attestor = Attestor(
+            verifier: SlowVerifier(returned: returned),
+            fetch: { try network.fetch($0) },
+            retryDelay: 0,
+            discoveryTimeout: 0.2,
+            fetchRouterAttestation: FakeRouterEndpoint(routers: ["router-a.example"], network: network).fetcher
+        )
+
+        let discovered = try await attestor.discoverRouter(onVerificationAttempt: { host, _ in reported.record(host) })
+        XCTAssertNil(discovered, "The deadline passed during the verification.")
+        await fulfillment(of: [returned], timeout: 5)
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertTrue(reported.values.isEmpty, "A router that discovery abandoned is not reported: \(reported.values)")
+    }
+
     func testDiscoveryStopsAtTheDeadlineBeforeTheTimerFires() async throws {
         let network = routers(rejecting: ["router-a.example"])
         let endpoint = FakeRouterEndpoint(routers: ["router-a.example", "router-b.example"], network: network)
