@@ -201,10 +201,29 @@ least one, are still checked before any network I/O.
 | the OpenAI client's base URL from the HTTP client's `baseURL`, whose path was the API path, or `/v1` for a bare origin | set by the SDK: the `apiPath` argument of `OpenAIClient`, `/v1/` by default, joined under the proxy URL, the enclave's origin or the gateway's URL, whose path is where the proxy or gateway is mounted. An empty or invalid API path is a configuration error |
 | `userCacheSecret` on an enclave client | gone: the enclave client sends bodies as they are; set `user_cache_secret` per request |
 | `attestationRelay: "relay.example"`, a host that serves `/.well-known/tinfoil-attestation?nonce=…&enclave=…` | `fetchAttestation: .relay(URL(string: "https://relay.example")!)`, a URL whose path is where the relay is mounted, or `AttestationFetcher { host, nonce in … }` |
-| a router client with `attestationRelay`, which skipped discovery and asked the relay for the fallback router | discovery always runs, and fetches every router's document through `fetchAttestation`; set `fetchRouterList: .relay(url)` to fetch the list through `{url}/routers` too |
+| a router client with `attestationRelay`, which skipped discovery and asked the relay for the fallback router | discovery always runs; `fetchAttestation` fetches the documents of the fallback and of every later verification of the chosen router, and `fetchRouterAttestation: .relay(url)` fetches each candidate router and its document through `{url}/router-attestation`; see "Router discovery" below |
 
 `OpenAIClient.httpClient` is an `any AttestedHTTPClient`; cast it to the
 concrete client for that client's own members.
+
+### Router discovery (after 0.9.0-rc.7)
+
+The router client no longer fetches a list of routers from
+`https://atc.tinfoil.sh/routers` and the document of each router that it
+tries from the router. It makes one request,
+`GET https://atc.tinfoil.sh/router-attestation?nonce={hex}`, and the endpoint
+picks a router, fetches that router's document for the client's nonce, and
+returns the document with the router's host in the `Tinfoil-Router-Host`
+header. A router that fails verification is excluded from the next request,
+as `&exclude={hosts}`, and a request that fails ends discovery with the
+fallback, `inference.tinfoil.sh`.
+
+| 0.9.0-rc.7 | now |
+|---|---|
+| `RouterOptions(fetchRouterList: .relay(url))`, which fetched `{url}/routers` | `RouterOptions(fetchRouterAttestation: .relay(url))`, which fetches `{url}/router-attestation?nonce={hex}[&exclude={hosts}]`; the relay forwards it to `https://atc.tinfoil.sh/router-attestation` with the same query and returns the status, the body and the `Tinfoil-Router-Host` header unchanged |
+| `RouterListFetcher { … }`, returning the hosts to try | `RouterAttestationFetcher { nonce, exclude in … }`, returning `(host: String, document: Data)`: a router that `exclude` doesn't name and its document for `nonce` |
+| `fetchAttestation` fetching the document of each router that discovery tries | `fetchAttestation` fetching the documents of the fallback and of every later verification of the chosen router; candidates' documents come with the candidates |
+| routers tried in a random order | the endpoint picks the router |
 
 ### Verification reports (after 0.9.0-rc.6)
 
