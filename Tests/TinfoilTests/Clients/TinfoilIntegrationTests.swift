@@ -50,7 +50,8 @@ final class TinfoilIntegrationTests: XCTestCase {
     /// Discovery's candidates come with their documents, so the attestation
     /// relay serves the fallback's verification and every later verification
     /// of the chosen router, and fails each of them when it is unreachable.
-    func testAnUnreachableAttestationRelayFailsTheVerificationsThatItServes() async {
+    func testAnUnreachableAttestationRelayFailsTheVerificationsThatItServes() async throws {
+        try requireLiveIntegration()
         do {
             let client = try await RouterHTTPClient(options: .init(
                 userCacheSecret: "test-secret",
