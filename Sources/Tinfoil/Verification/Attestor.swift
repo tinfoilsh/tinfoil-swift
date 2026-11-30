@@ -139,16 +139,22 @@ struct Attestor: Sendable {
                 // This runs in a task of its own, outside any actor, so the
                 // callback can call the client. Once the deadline or the
                 // caller has cancelled discovery, a candidate that is still
-                // being fetched is abandoned, not verified, so it isn't
+                // being fetched or verified is abandoned, so it isn't
                 // reported.
                 guard !Task.isCancelled else {
                     return nil
                 }
                 do {
                     let verified = try verifyCandidate(document: document, nonce: nonce, host: host, pin: pin, requiresHPKEKey: requiresHPKEKey)
+                    guard !Task.isCancelled else {
+                        return nil
+                    }
                     onVerificationAttempt?(host, .success(verified))
                     return DiscoveredRouter(host: host, report: verified)
                 } catch let error as TinfoilError {
+                    guard !Task.isCancelled else {
+                        return nil
+                    }
                     onVerificationAttempt?(host, .failure(error))
                 }
                 excluded.append(host)
