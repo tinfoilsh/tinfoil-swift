@@ -119,11 +119,13 @@ public struct AttestationFetcher: Sendable {
 /// Discovery calls it with a fresh challenge nonce for each candidate, and
 /// with the hosts that it has rejected so far, in the order that it rejected
 /// them. It returns the host of a router that those hosts don't include, and
-/// that router's document for the nonce. The host is a DNS name or IPv4
-/// address of ASCII letters, digits and "-" in labels separated by single
-/// dots, or an IPv6 address in brackets in its canonical RFC 5952 form with
-/// no zone, optionally followed by ":" and a port from 1 to 65535 with no
-/// leading zero, so that each router has one spelling. Discovery
+/// that router's document for the nonce. The host is a DNS name of ASCII
+/// letters, digits and "-" in labels separated by single dots, whose last
+/// label is neither all digits nor starts with "0x"; an IPv4 address in
+/// dotted-decimal form without leading zeros; or an IPv6 address in brackets
+/// in its canonical RFC 5952 form with no zone. It is optionally followed by
+/// ":" and a port from 1 to 65535 with no leading zero, so that each router
+/// has one spelling. Discovery
 /// verifies the document against the nonce as the document of that host, so
 /// the fetcher only proposes a candidate: it can make verification fail, but
 /// it can't make a router pass that wouldn't pass otherwise. A router that
@@ -286,11 +288,11 @@ public struct RouterAttestationFetcher: Sendable {
 /// Whether host is a router host in its one accepted spelling: a DNS name or
 /// IPv4 address of ASCII letters, digits and "-", in labels of 1 to 63
 /// characters separated by single dots and at most 253 characters in all,
-/// whose last label, if it is all digits or starts with "0x", makes it an
-/// IPv4 address in dotted-decimal form without leading zeros, or an IPv6
-/// address in brackets in its canonical RFC 5952 form (compared
-/// without regard to case) with no zone, either optionally followed by ":"
-/// and a port from 1 to 65535 with no leading zero. Nothing else, such as
+/// which must be an IPv4 address in dotted-decimal form without leading
+/// zeros when its last label is all digits or starts with "0x"; or an IPv6
+/// address in brackets in its canonical RFC 5952 form (compared without
+/// regard to case) with no zone; either optionally followed by ":" and a
+/// port from 1 to 65535 with no leading zero. Nothing else, such as
 /// percent-encoding, a comma or a trailing dot, is accepted, so that a
 /// router that discovery excluded can't come back under another spelling.
 func isRouterHost(_ host: String) -> Bool {
