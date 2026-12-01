@@ -241,8 +241,28 @@ final class AttestorTests: XCTestCase {
         }
     }
 
+    /// Each router has one spelling, so that an excluded router can't come
+    /// back under another.
+    func testOnlyOneSpellingOfARouterHostIsAccepted() {
+        for host in ["router.example", "ROUTER.example", "router.example:8443", "a", "192.0.2.1", "192.0.2.1:443",
+                     "[2001:db8::1]", "[2001:DB8::1]:443", "[::1]", "[::ffff:192.0.2.1]", "[2001:db8:0:1:1:1:1:1]",
+                     String(repeating: "a", count: 63) + ".example", "router.example:65535", "router.example:1"] {
+            XCTAssertTrue(isRouterHost(host), "\(host) should be accepted")
+        }
+        let longName = Array(repeating: String(repeating: "a", count: 63), count: 4).joined(separator: ".")
+        XCTAssertEqual(longName.count, 255)
+        for host in ["", "router-%61.example", "a.example%3A443", "a.example,b.example", "a.example, b.example", "a.example.",
+                     "a..example", ".a.example", "a_b.example", "router .example", "https://a.example", "a.example/path",
+                     "user@a.example", "a.example?q", "a.example#f", "[fe80::1%25en0]", "[fe80::1%en0]", "[2001:0db8::1]",
+                     "[2001:db8:0:0:0:0:0:1]", "[192.0.2.1]", "[::1", "[::1]x", "[::1]:0", "a.example:", "a.example:0",
+                     "a.example:0443", "a.example:65536", "a.example:+443", "a:b:c", String(repeating: "a", count: 64) + ".example",
+                     longName, "[2001:db8::0:1]", "[2001:db8:0::1:1:1:1:1]", "[::ffff:c000:201]", "routér.example"] {
+            XCTAssertFalse(isRouterHost(host), "\(host) should be refused")
+        }
+    }
+
     func testAHostWithAPortIsAValidCandidate() async throws {
-        for host in ["router-a.example:8443", "127.0.0.1:8443", "[::1]:8443", "[fe80::1%25en0]:8443", "ROUTER-A.example"] {
+        for host in ["router-a.example:8443", "127.0.0.1:8443", "[::1]:8443", "[2001:DB8::1]:443", "ROUTER-A.example"] {
             let network = routers()
             let attestor = attestor(FakeVerifier(), network, fetchRouterAttestation: RouterAttestationFetcher { nonce, _ in
                 (host, Data("ok:\(nonce.hexString)".utf8))

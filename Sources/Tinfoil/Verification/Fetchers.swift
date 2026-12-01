@@ -118,13 +118,17 @@ public struct AttestationFetcher: Sendable {
 ///
 /// Discovery calls it with a fresh challenge nonce for each candidate, and
 /// with the hosts that it has rejected so far, in the order that it rejected
-/// them. It returns the host, with an optional port, of a router that those
-/// hosts don't include, and that router's document for the nonce. Discovery
+/// them. It returns the host of a router that those hosts don't include, and
+/// that router's document for the nonce. The host is a DNS name or IPv4
+/// address of ASCII letters, digits and "-" in labels separated by single
+/// dots, or an IPv6 address in brackets in its canonical RFC 5952 form with
+/// no zone, optionally followed by ":" and a port from 1 to 65535 with no
+/// leading zero, so that each router has one spelling. Discovery
 /// verifies the document against the nonce as the document of that host, so
 /// the fetcher only proposes a candidate: it can make verification fail, but
 /// it can't make a router pass that wouldn't pass otherwise. A router that
-/// fails verification is excluded from the next call. An error, a host that
-/// isn't a host with an optional port, a host that was excluded, or a
+/// fails verification is excluded from the next call. An error, a host in
+/// any other form, a host that was excluded, or a
 /// document over 32 MiB ends discovery with the fallback,
 /// `inference.tinfoil.sh`, and is not reported. The fallback, and the chosen
 /// router whenever the client verifies it again, are verified through the
@@ -149,8 +153,8 @@ public struct RouterAttestationFetcher: Sendable {
 
     /// A fetcher that calls `fetch` with the challenge nonce that the
     /// document must answer and the hosts that discovery has excluded, and
-    /// returns a router's host, with an optional port, and the bytes of that
-    /// router's document for the nonce.
+    /// returns a router's host, in the form that `RouterAttestationFetcher`
+    /// describes, and the bytes of that router's document for the nonce.
     ///
     /// The task that runs it is cancelled when the caller of the client's
     /// initializer is cancelled, after 30 seconds, and when discovery's own
@@ -180,8 +184,10 @@ public struct RouterAttestationFetcher: Sendable {
     /// caller. It takes a `2xx` response's body as the document and its
     /// `Tinfoil-Router-Host` header as the router's host, and applies the
     /// bounds of a direct fetch: 30 seconds, 32 MiB, and no redirect to a URL
-    /// that isn't HTTPS. A missing, repeated or invalid `Tinfoil-Router-Host`
-    /// header is a failed fetch, which ends discovery with the fallback.
+    /// that isn't HTTPS. A missing or repeated `Tinfoil-Router-Host` header,
+    /// or one that doesn't name a host in the form that
+    /// `RouterAttestationFetcher` describes, is a failed fetch, which ends
+    /// discovery with the fallback.
     ///
     /// - Parameter url: The relay's base URL, under the rules of
     ///   `AttestationFetcher.relay(_:)`. It is refused when a client is
@@ -232,21 +238,21 @@ public struct RouterAttestationFetcher: Sendable {
     /// The router that a router attestation response names in its
     /// `Tinfoil-Router-Host` header. A missing, repeated or invalid header is
     /// a network error, as a response that can't be used is. Foundation folds
-    /// a repeated header into one comma-separated value, which is not a host
-    /// with an optional port, so the host check refuses it.
+    /// a repeated header into one comma-separated value, which is not a
+    /// router host, so the host check refuses it.
     static func routerHost(of response: HTTPURLResponse) throws -> String {
         guard let host = response.value(forHTTPHeaderField: TinfoilConstants.routerHostHeader), !host.isEmpty else {
             throw TinfoilError.network("the router attestation response names no router: missing \(TinfoilConstants.routerHostHeader) header")
         }
-        guard isHostWithOptionalPort(host) else {
+        guard isRouterHost(host) else {
             throw TinfoilError.network("the router attestation response names an invalid router host \"\(host)\"")
         }
         return host
     }
 
     /// Fetches a candidate through the closure, bounded to timeout seconds,
-    /// and checks what it returns: a host with an optional port that
-    /// `exclude` doesn't name, compared without regard to case, and a
+    /// and checks what it returns: a router host, under `isRouterHost(_:)`,
+    /// that `exclude` doesn't name, compared without regard to case, and a
     /// document of at most 32 MiB. A cancellation passes through as
     /// `CancellationError`; discovery treats any other error as a failed
     /// fetch.
@@ -264,7 +270,7 @@ public struct RouterAttestationFetcher: Sendable {
             throw TinfoilError.network("fetching a router's attestation timed out after \(Int(timeout)) seconds")
         }
         let (host, document) = fetched
-        guard isHostWithOptionalPort(host) else {
+        guard isRouterHost(host) else {
             throw TinfoilError.network("the router attestation fetch named an invalid router host \"\(host)\"")
         }
         guard !exclude.contains(where: { $0.caseInsensitiveCompare(host) == .orderedSame }) else {
@@ -277,26 +283,91 @@ public struct RouterAttestationFetcher: Sendable {
     }
 }
 
-/// Whether host is a host name or IP address, with an optional port, that
-/// forms an `https` origin with nothing else: no scheme, user information,
-/// path, query, fragment, comma or percent-encoding outside an IPv6 zone.
-func isHostWithOptionalPort(_ host: String) -> Bool {
-    // URL syntax accepts "," in a host as a sub-delimiter, but no host name
-    // or address contains one, and a repeated header that Foundation folded
-    // into one value does. It also accepts percent-encoding, which would let
-    // one host be written in several ways and so pass the case-insensitive
-    // exclusion check; only an IPv6 zone, "%25" inside brackets, keeps it.
-    guard !host.isEmpty, !host.contains(","), !host.contains("%") || host.hasPrefix("["),
-          let components = URLComponents(string: "https://" + host),
-          let name = components.percentEncodedHost, !name.isEmpty,
-          components.user == nil, components.password == nil,
-          components.percentEncodedPath.isEmpty, components.query == nil, components.fragment == nil
+/// Whether host is a router host in its one accepted spelling: a DNS name or
+/// IPv4 address of ASCII letters, digits and "-", in labels of 1 to 63
+/// characters separated by single dots and at most 253 characters in all,
+/// or an IPv6 address in brackets in its canonical RFC 5952 form (compared
+/// without regard to case) with no zone, either optionally followed by ":"
+/// and a port from 1 to 65535 with no leading zero. Nothing else, such as
+/// percent-encoding, a comma or a trailing dot, is accepted, so that a
+/// router that discovery excluded can't come back under another spelling.
+func isRouterHost(_ host: String) -> Bool {
+    if host.hasPrefix("[") {
+        guard let end = host.firstIndex(of: "]") else {
+            return false
+        }
+        let literal = String(host[host.index(after: host.startIndex)..<end])
+        let rest = host[host.index(after: end)...]
+        guard let canonical = canonicalIPv6(literal), canonical.caseInsensitiveCompare(literal) == .orderedSame else {
+            return false
+        }
+        return rest.isEmpty || (rest.hasPrefix(":") && isPort(rest.dropFirst()))
+    }
+    var name = Substring(host)
+    if let colon = host.lastIndex(of: ":") {
+        guard isPort(host[host.index(after: colon)...]) else {
+            return false
+        }
+        name = host[..<colon]
+    }
+    guard name.utf8.count <= 253 else {
+        return false
+    }
+    return name.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { label in
+        (1...63).contains(label.utf8.count) && label.unicodeScalars.allSatisfy { scalar in
+            scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || scalar == "-")
+        }
+    }
+}
+
+/// Whether text is a port from 1 to 65535 in decimal digits with no leading
+/// zero
+private func isPort(_ text: Substring) -> Bool {
+    guard (1...5).contains(text.utf8.count), text.first != "0",
+          text.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }),
+          let port = Int(text)
     else {
         return false
     }
-    // The host must be written exactly as it parses, so that nothing that
-    // the parser dropped or normalized changes which origin it names.
-    return name + (components.port.map { ":\($0)" } ?? "") == host
+    return port <= 65535
+}
+
+/// The canonical RFC 5952 text form of the IPv6 address in text, which has
+/// no brackets, or nil when text is not an IPv6 address without a zone. It
+/// writes an IPv4-mapped address as "::ffff:" and a dotted IPv4 address, as
+/// tinfoil-go does.
+private func canonicalIPv6(_ text: String) -> String? {
+    guard !text.contains("%") else {
+        return nil
+    }
+    var address = in6_addr()
+    guard inet_pton(AF_INET6, text, &address) == 1 else {
+        return nil
+    }
+    let bytes = withUnsafeBytes(of: &address) { Array($0) }
+    if bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xff, bytes[11] == 0xff {
+        return "::ffff:" + bytes[12...].map(String.init).joined(separator: ".")
+    }
+    let groups = (0..<8).map { Int(bytes[2 * $0]) << 8 | Int(bytes[2 * $0 + 1]) }
+    // The longest run of at least two zero groups, the first if several tie,
+    // is written as "::".
+    var best: Range<Int>?
+    var start: Int?
+    for index in 0...8 {
+        if index < 8, groups[index] == 0 {
+            start = start ?? index
+        } else if let runStart = start {
+            if index - runStart >= 2, index - runStart > (best?.count ?? 0) {
+                best = runStart..<index
+            }
+            start = nil
+        }
+    }
+    let hex = { (range: Range<Int>) in groups[range].map { String($0, radix: 16) }.joined(separator: ":") }
+    guard let best else {
+        return hex(0..<8)
+    }
+    return hex(0..<best.lowerBound) + "::" + hex(best.upperBound..<8)
 }
 
 /// `path` joined under `base`'s path, with the same result whether or not
