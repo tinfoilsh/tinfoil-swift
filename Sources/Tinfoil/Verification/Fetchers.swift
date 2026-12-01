@@ -279,12 +279,14 @@ public struct RouterAttestationFetcher: Sendable {
 
 /// Whether host is a host name or IP address, with an optional port, that
 /// forms an `https` origin with nothing else: no scheme, user information,
-/// path, query, fragment or comma.
+/// path, query, fragment, comma or percent-encoding outside an IPv6 zone.
 func isHostWithOptionalPort(_ host: String) -> Bool {
     // URL syntax accepts "," in a host as a sub-delimiter, but no host name
     // or address contains one, and a repeated header that Foundation folded
-    // into one value does.
-    guard !host.isEmpty, !host.contains(","),
+    // into one value does. It also accepts percent-encoding, which would let
+    // one host be written in several ways and so pass the case-insensitive
+    // exclusion check; only an IPv6 zone, "%25" inside brackets, keeps it.
+    guard !host.isEmpty, !host.contains(","), !host.contains("%") || host.hasPrefix("["),
           let components = URLComponents(string: "https://" + host),
           let name = components.percentEncodedHost, !name.isEmpty,
           components.user == nil, components.password == nil,

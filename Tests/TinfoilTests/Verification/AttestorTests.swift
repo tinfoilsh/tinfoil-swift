@@ -203,7 +203,7 @@ final class AttestorTests: XCTestCase {
             }),
         ]
         for host in ["", "https://router-a.example", "router-a.example/", "router-a.example/path", "user@router-a.example",
-                     "router-a.example?x=1", "router-a.example#f", "router a.example", "router-a.example:port", ":443", "router-a.example,"] {
+                     "router-a.example?x=1", "router-a.example#f", "router a.example", "router-a.example:port", ":443", "router-a.example,", "router-%61.example", "router-a.example%3A443"] {
             replies.append(("host \"\(host)\"", { url in (ok(url), respond(url, [TinfoilConstants.routerHostHeader: host])) }))
         }
         for (name, get) in replies {
