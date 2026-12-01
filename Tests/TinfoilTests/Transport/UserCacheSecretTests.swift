@@ -83,12 +83,16 @@ final class UserCacheSecretTests: XCTestCase {
 
     func testARouterWhoseSecretCantBeGeneratedFailsBeforeDiscovery() async throws {
         let process = UserCacheSecret.ProcessSecret(random: failingOnce(status: errSecAllocate))
-        // Discovery fetches the router list first.
+        // Discovery fetches a candidate router first.
         let fetches = Calls()
-        let attestor = Attestor(verifier: FakeVerifier(), fetch: { _ in
-            _ = fetches.record()
-            throw TinfoilError.network("no network in this test")
-        })
+        let attestor = Attestor(
+            verifier: FakeVerifier(),
+            fetch: { _ in throw TinfoilError.network("no network in this test") },
+            fetchRouterAttestation: RouterAttestationFetcher { _, _ in
+                _ = fetches.record()
+                throw TinfoilError.network("no network in this test")
+            }
+        )
         do {
             _ = try await EnclaveConnection.router(
                 attestor: attestor,
@@ -169,7 +173,11 @@ final class UserCacheSecretTests: XCTestCase {
     func testDiscoveringARouterUsesTheProcessSecret() async throws {
         // Discovery finds no router, so the fallback, Tinfoil's router, is used.
         let connection = try await EnclaveConnection.router(
-            attestor: Attestor(verifier: FakeVerifier(), fetch: { _ in throw TinfoilError.network("no network in this test") }),
+            attestor: Attestor(
+                verifier: FakeVerifier(),
+                fetch: { _ in throw TinfoilError.network("no network in this test") },
+                fetchRouterAttestation: RouterAttestationFetcher { _, _ in throw TinfoilError.network("no network in this test") }
+            ),
             transportMode: .ehbp,
             baseURL: nil,
             userCacheSecret: nil,

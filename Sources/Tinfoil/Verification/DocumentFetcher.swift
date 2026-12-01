@@ -23,7 +23,7 @@ struct DocumentFetcher: Sendable {
     ///   configuration; tests substitute protocol classes.
     init(
         timeout: TimeInterval = 30,
-        maximumBodyBytes: Int = 32 << 20,
+        maximumBodyBytes: Int = TinfoilConstants.maximumDocumentBytes,
         makeConfiguration: @escaping @Sendable () -> URLSessionConfiguration = { .ephemeral }
     ) {
         self.timeout = timeout
@@ -35,6 +35,12 @@ struct DocumentFetcher: Sendable {
     /// `allowingLoopbackHTTP`, HTTP to a host that is `localhost` or a
     /// loopback IP address as written, as a relay on the device may be.
     func fetch(_ url: URL, allowingLoopbackHTTP: Bool = false) async throws -> Data {
+        try await fetchResponse(url, allowingLoopbackHTTP: allowingLoopbackHTTP).body
+    }
+
+    /// Fetches url as `fetch` does, and also returns the successful response,
+    /// whose headers a router attestation fetch reads.
+    func fetchResponse(_ url: URL, allowingLoopbackHTTP: Bool = false) async throws -> (body: Data, response: HTTPURLResponse) {
         let loopbackHTTP = allowingLoopbackHTTP && url.scheme?.lowercased() == "http" && URLHelpers.hasLoopbackHost(url)
         guard url.scheme?.lowercased() == "https" || loopbackHTTP else {
             throw TinfoilError.configuration("attestation must be fetched over HTTPS, not \(url.absoluteString)")
@@ -77,7 +83,7 @@ struct DocumentFetcher: Sendable {
                     throw tooLarge(url)
                 }
             }
-            return body
+            return (body, response)
         } catch let error as TinfoilError {
             throw error
         } catch {

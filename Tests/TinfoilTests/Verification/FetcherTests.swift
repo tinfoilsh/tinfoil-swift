@@ -2,7 +2,7 @@ import XCTest
 import Foundation
 @testable import Tinfoil
 
-/// The caller's choice of how attestation documents and the router list are
+/// The caller's choice of how attestation documents and candidate routers are
 /// fetched: the relay protocol, URL checks before any I/O, where each
 /// fetcher is used, and how its errors are reported.
 final class FetcherTests: XCTestCase {
@@ -70,34 +70,111 @@ final class FetcherTests: XCTestCase {
         let document = try await attestation(host: "enclave.example", nonce: nonce)
         XCTAssertEqual(document, Data("document".utf8), "The body is the document, unchanged.")
 
-        let list = RouterListFetcher.relay(URL(string: "https://app.example/tinfoil")!) { url in
-            asked.value.append(url)
-            return Data(#"["router-a.example","router-b.example"]"#.utf8)
+        for relay in ["https://app.example/tinfoil", "https://app.example/tinfoil/", "https://app.example"] {
+            let routers = RouterAttestationFetcher.relay(URL(string: relay)!) { url in
+                asked.value.append(url)
+                return (Data("router document".utf8), Self.routerResponse(url, host: "router-a.example:8443"))
+            }
+            let candidate = try await routers(nonce: nonce, exclude: [])
+            XCTAssertEqual(candidate.host, "router-a.example:8443", "The host is the Tinfoil-Router-Host header.")
+            XCTAssertEqual(candidate.document, Data("router document".utf8), "The body is the document, unchanged.")
         }
-        let routers = try await list.fetch()
-        XCTAssertEqual(routers, ["router-a.example", "router-b.example"])
-        let root = RouterListFetcher.relay(URL(string: "https://app.example")!) { url in
+        let excluding = RouterAttestationFetcher.relay(URL(string: "https://app.example/tinfoil")!) { url in
             asked.value.append(url)
-            return Data("[]".utf8)
+            return (Data(), Self.routerResponse(url, host: "router-c.example"))
         }
-        _ = try await root.fetch()
+        _ = try await excluding(nonce: nonce, exclude: ["a.example", "b.example:8443"])
         XCTAssertEqual(asked.value.map(\.absoluteString), [
             "https://app.example/tinfoil/.well-known/tinfoil-attestation?nonce=\(nonceHex)&enclave=enclave.example",
-            "https://app.example/tinfoil/routers",
-            "https://app.example/routers",
+            "https://app.example/tinfoil/router-attestation?nonce=\(nonceHex)",
+            "https://app.example/tinfoil/router-attestation?nonce=\(nonceHex)",
+            "https://app.example/router-attestation?nonce=\(nonceHex)",
+            "https://app.example/tinfoil/router-attestation?nonce=\(nonceHex)&exclude=a.example,b.example%3A8443",
         ])
     }
 
-    func testARelayedRouterListIsParsedAsTinfoilsIs() async {
-        for body in [#"{"routers":[]}"#, "[1,2]", "not json", #"["a",null]"#] {
-            let list = RouterListFetcher.relay(URL(string: "https://app.example")!) { _ in Data(body.utf8) }
+    /// A successful router attestation response that names host
+    private static func routerResponse(_ url: URL, host: String?) -> HTTPURLResponse {
+        HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: host.map { [TinfoilConstants.routerHostHeader: $0] } ?? [:])!
+    }
+
+    func testARelayedRouterResponseMustNameAValidRouterHost() async {
+        for host in [nil, "", "https://router-a.example", "router-a.example/path", "user@router-a.example", "router-a.example?x"] as [String?] {
+            let routers = RouterAttestationFetcher.relay(URL(string: "https://app.example")!) { url in
+                (Data("document".utf8), Self.routerResponse(url, host: host))
+            }
             do {
-                _ = try await list.fetch()
-                XCTFail("\(body) is not a router list")
+                _ = try await routers(nonce: nonce, exclude: [])
+                XCTFail("\(String(describing: host)) is not a router host")
             } catch TinfoilError.networkError {
             } catch {
-                XCTFail("expected a network error for \(body), got \(error)")
+                XCTFail("expected a network error for \(String(describing: host)), got \(error)")
             }
+        }
+    }
+
+    private func stubbedFetcher() -> DocumentFetcher {
+        DocumentFetcher {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StubURLProtocol.self]
+            return configuration
+        }
+    }
+
+    /// The router attestation relay sends the SDK identity headers of a
+    /// direct fetch and never the API key, and reads the response with the
+    /// limits of a direct fetch.
+    func testTheRouterAttestationRelayFetchesAsADirectFetchDoes() async throws {
+        let fetcher = stubbedFetcher()
+        let routers = RouterAttestationFetcher.relay(URL(string: "https://app.example/tinfoil")!) {
+            try await fetcher.fetchResponse($0, allowingLoopbackHTTP: true)
+        }
+        StubURLProtocol.serve { _ in
+            .headed(status: 200, headers: [TinfoilConstants.routerHostHeader: "router-a.example"], body: Data("document".utf8))
+        }
+
+        let candidate = try await routers(nonce: nonce, exclude: [])
+
+        XCTAssertEqual(candidate.host, "router-a.example")
+        XCTAssertEqual(candidate.document, Data("document".utf8))
+        let request = try XCTUnwrap(StubURLProtocol.requests.first)
+        XCTAssertEqual(request.url?.absoluteString, "https://app.example/tinfoil/router-attestation?nonce=\(nonceHex)")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Tinfoil-SDK"), TinfoilConstants.sdkName)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Tinfoil-SDK-Version"), TinfoilConstants.sdkVersion)
+        XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"), "The relay request carries no API key.")
+
+        let failures: [(StubURLProtocol.Reply, String)] = [
+            (.headed(status: 503, headers: [TinfoilConstants.routerHostHeader: "router-a.example"], body: Data()), "503"),
+            (.headed(status: 200, headers: [TinfoilConstants.routerHostHeader: "router-a.example"], body: Data(count: TinfoilConstants.maximumDocumentBytes + 1)), "oversized"),
+            (.redirect(to: URL(string: "http://app.example/tinfoil/router-attestation")!), "redirect to HTTP"),
+        ]
+        for (reply, name) in failures {
+            StubURLProtocol.serve { _ in reply }
+            do {
+                _ = try await routers(nonce: nonce, exclude: [])
+                XCTFail("\(name) must fail")
+            } catch TinfoilError.networkError {
+            } catch {
+                XCTFail("expected a network error for \(name), got \(error)")
+            }
+        }
+    }
+
+    func testACallerWhoCancelsTheRouterAttestationRelayGetsTheCancellation() async {
+        let fetcher = stubbedFetcher()
+        let routers = RouterAttestationFetcher.relay(URL(string: "https://app.example/tinfoil")!) {
+            try await fetcher.fetchResponse($0, allowingLoopbackHTTP: true)
+        }
+        StubURLProtocol.serve { _ in .hang }
+        let task = Task { try await routers(nonce: self.nonce, exclude: []) }
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("expected the cancellation")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("expected a CancellationError, got \(error)")
         }
     }
 
@@ -105,7 +182,7 @@ final class FetcherTests: XCTestCase {
     /// a loopback relay.
     func testARelayFetchIsHTTPSOrLoopbackHTTP() async {
         do {
-            _ = try await DocumentFetcher().fetch(URL(string: "http://relay.example/routers")!, allowingLoopbackHTTP: true)
+            _ = try await DocumentFetcher().fetch(URL(string: "http://relay.example/router-attestation")!, allowingLoopbackHTTP: true)
             XCTFail("plaintext to another host must be refused")
         } catch TinfoilError.configurationError {
         } catch {
@@ -113,7 +190,7 @@ final class FetcherTests: XCTestCase {
         }
         do {
             // Nothing listens on port 9, so the fetch is made and fails.
-            _ = try await DocumentFetcher(timeout: 2).fetch(URL(string: "http://127.0.0.1:9/routers")!, allowingLoopbackHTTP: true)
+            _ = try await DocumentFetcher(timeout: 2).fetch(URL(string: "http://127.0.0.1:9/router-attestation")!, allowingLoopbackHTTP: true)
             XCTFail("nothing listens on port 9")
         } catch TinfoilError.networkError {
         } catch {
@@ -156,7 +233,7 @@ final class FetcherTests: XCTestCase {
             do {
                 _ = try await RouterHTTPClient(options: .init(
                     fetchAttestation: AttestationFetcher { _, _ in throw TinfoilError.network("no network in this test") },
-                    fetchRouterList: .relay(relay)
+                    fetchRouterAttestation: .relay(relay)
                 ))
                 XCTFail("\(url) must be refused")
             } catch TinfoilError.configurationError {
@@ -181,16 +258,34 @@ final class FetcherTests: XCTestCase {
         XCTAssertEqual(recorder.hosts, ["enclave.example", "enclave.example"])
     }
 
+    /// A router source that proposes each of hosts that discovery hasn't
+    /// excluded, in order, with a document of `verdict` for the nonce, and
+    /// fails once none is left. It records each call's exclusions.
+    private func proposing(
+        _ hosts: [String],
+        verdict: String = "ok",
+        calls: Box<[[String]]>
+    ) -> RouterAttestationFetcher {
+        RouterAttestationFetcher { nonce, exclude in
+            calls.value.append(exclude)
+            guard let host = hosts.first(where: { !exclude.contains($0) }) else {
+                throw URLError(.resourceUnavailable)
+            }
+            return (host, Data("\(verdict):\(nonce.hexString)".utf8))
+        }
+    }
+
+    /// Candidates' documents come from the router source, and the
+    /// fallback's from the attestation fetcher; nothing is fetched directly.
     func testDiscoveryUsesBothFetchersAndTheFallback() async throws {
-        // Each listed router is rejected, so the fallback serves.
-        let recorder = Recorder { $0 == TinfoilConstants.fallbackEnclave ? "ok" : "reject" }
+        let recorder = Recorder()
+        let calls = Box<[[String]]>(value: [])
         let attestor = Attestor(
             verifier: FakeVerifier(),
             fetch: noDirectFetch,
             retryDelay: 0,
             fetchAttestation: recorder.fetcher,
-            fetchRouterList: RouterListFetcher { ["router-a.example", "router-b.example"] },
-            shuffle: { $0 }
+            fetchRouterAttestation: proposing(["router-a.example", "router-b.example"], verdict: "reject", calls: calls)
         )
 
         let connection = try await EnclaveConnection.router(
@@ -203,7 +298,38 @@ final class FetcherTests: XCTestCase {
         _ = try await connection.ensureVerified()
 
         XCTAssertEqual(connection.enclave, TinfoilConstants.fallbackEnclave)
-        XCTAssertEqual(recorder.hosts, ["router-a.example", "router-b.example", TinfoilConstants.fallbackEnclave])
+        XCTAssertEqual(calls.value, [[], ["router-a.example"], ["router-a.example", "router-b.example"]])
+        XCTAssertEqual(recorder.hosts, [TinfoilConstants.fallbackEnclave], "Candidates are not fetched through the attestation fetcher.")
+    }
+
+    /// The chosen router keeps discovery's verification, and later
+    /// verifications go through the attestation fetcher, never the router
+    /// source.
+    func testTheChosenRouterIsVerifiedAgainThroughTheAttestationFetcher() async throws {
+        let recorder = Recorder()
+        let calls = Box<[[String]]>(value: [])
+        let attestor = Attestor(
+            verifier: FakeVerifier(),
+            fetch: noDirectFetch,
+            retryDelay: 0,
+            fetchAttestation: recorder.fetcher,
+            fetchRouterAttestation: proposing(["router-a.example"], calls: calls)
+        )
+
+        let connection = try await EnclaveConnection.router(
+            attestor: attestor,
+            transportMode: .tls,
+            baseURL: nil,
+            userCacheSecret: "secret",
+            onVerificationAttempt: nil
+        )
+        _ = try await connection.ensureVerified()
+        XCTAssertEqual(recorder.hosts, [], "Discovery's verification is reused.")
+        _ = try await connection.reverify()
+
+        XCTAssertEqual(connection.enclave, "router-a.example")
+        XCTAssertEqual(calls.value.count, 1, "Discovery doesn't run again.")
+        XCTAssertEqual(recorder.hosts, ["router-a.example"])
     }
 
     /// Discovery runs with an EHBP proxy and both relays: requests go to the
@@ -219,9 +345,9 @@ final class FetcherTests: XCTestCase {
                 asked.value.append(url)
                 return Data(FakeNetwork.document("ok", for: url).utf8)
             },
-            fetchRouterList: .relay(relay) { url in
+            fetchRouterAttestation: .relay(relay) { url in
                 asked.value.append(url)
-                return Data(#"["router-a.example"]"#.utf8)
+                return (Data(FakeNetwork.document("ok", for: url).utf8), Self.routerResponse(url, host: "router-a.example"))
             }
         )
 
@@ -232,45 +358,42 @@ final class FetcherTests: XCTestCase {
             userCacheSecret: "secret",
             onVerificationAttempt: nil
         )
+        _ = try await connection.reverify()
 
         XCTAssertEqual(connection.enclave, "router-a.example")
         XCTAssertEqual(connection.baseURL.absoluteString, "https://app.example/tinfoil/proxy")
-        XCTAssertEqual(asked.value.map(\.path), ["/tinfoil/routers", "/tinfoil/.well-known/tinfoil-attestation"])
+        XCTAssertEqual(asked.value.map(\.path), ["/tinfoil/router-attestation", "/tinfoil/.well-known/tinfoil-attestation"])
     }
 
-    func testAFailedRouterListFallsBackWithoutTinfoilsList() async throws {
+    func testAFailedRouterFetcherFallsBack() async throws {
         let recorder = Recorder()
         let attestor = Attestor(
             verifier: FakeVerifier(),
             fetch: noDirectFetch,
             retryDelay: 0,
             fetchAttestation: recorder.fetcher,
-            fetchRouterList: RouterListFetcher { throw URLError(.notConnectedToInternet) }
+            fetchRouterAttestation: RouterAttestationFetcher { _, _ in throw URLError(.notConnectedToInternet) }
         )
 
-        let discovered = try await attestor.discoverRouter()
+        let connection = try await EnclaveConnection.router(
+            attestor: attestor,
+            transportMode: .tls,
+            baseURL: nil,
+            userCacheSecret: "secret",
+            onVerificationAttempt: nil
+        )
+        _ = try await connection.ensureVerified()
 
-        XCTAssertNil(discovered)
-        XCTAssertEqual(recorder.hosts, [], "No router is tried, and Tinfoil's list isn't fetched.")
+        XCTAssertEqual(connection.enclave, TinfoilConstants.fallbackEnclave)
+        XCTAssertEqual(recorder.hosts, [TinfoilConstants.fallbackEnclave], "Only the fallback is verified.")
     }
 
-    func testTheRouterListIsShuffled() async throws {
-        let list = ["router-a.example", "router-b.example"]
-        let first = Box<Set<String>>(value: [])
-        for _ in 0..<64 {
-            let attestor = Attestor(
-                verifier: FakeVerifier(),
-                fetch: noDirectFetch,
-                retryDelay: 0,
-                fetchAttestation: Recorder().fetcher,
-                fetchRouterList: RouterListFetcher { list }
-            )
-            if let discovered = try await attestor.discoverRouter() {
-                first.value.insert(discovered.host)
-            }
-        }
-        XCTAssertEqual(first.value, Set(list), "Either router is tried first.")
-        XCTAssertEqual(list, ["router-a.example", "router-b.example"], "The caller's list is unchanged.")
+    func testTinfoilsEndpointIsTheDefaultRouterSource() throws {
+        XCTAssertNil(RouterAttestationFetcher.tinfoil.relayURL, "Tinfoil's endpoint is not a relay that a client checks.")
+        XCTAssertEqual(
+            try RouterAttestationFetcher.routerAttestationURL(TinfoilConstants.routerAttestationBaseURL, nonce: nonce, exclude: []).absoluteString,
+            "https://atc.tinfoil.sh/router-attestation?nonce=\(nonceHex)"
+        )
     }
 
     // MARK: - Errors
@@ -354,7 +477,7 @@ final class FetcherTests: XCTestCase {
         XCTAssertLessThan(ContinuousClock.now - start, .seconds(5))
     }
 
-    func testDiscoveryFallsBackAtTheDeadlineDespiteAStuckRouterList() async throws {
+    func testDiscoveryFallsBackAtTheDeadlineDespiteAStuckRouterFetcher() async throws {
         let released = Release()
         defer { released.release() }
         let attestor = Attestor(
@@ -363,7 +486,9 @@ final class FetcherTests: XCTestCase {
             retryDelay: 0,
             discoveryTimeout: 0.1,
             fetchAttestation: Recorder().fetcher,
-            fetchRouterList: RouterListFetcher { await self.stubborn(released, ["router-a.example"]) }
+            fetchRouterAttestation: RouterAttestationFetcher { nonce, _ in
+                await self.stubborn(released, ("router-a.example", Data("ok:\(nonce.hexString)".utf8)))
+            }
         )
         let start = ContinuousClock.now
         let discovered = try await attestor.discoverRouter()

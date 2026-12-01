@@ -313,4 +313,19 @@ final class ClientTests: XCTestCase {
         XCTAssertEqual(latest?.report, report)
     }
 
+    /// Tinfoil's router attestation endpoint proposes a router whose
+    /// document, fetched for the client's nonce, verifies, so discovery
+    /// doesn't need the fallback.
+    func testTinfoilsRouterEndpointProposesARouterThatVerifies() async throws {
+        try requireLiveIntegration()
+        let attestor = Attestor(verifier: try GoAttestationVerifier(trust: nil))
+
+        let discovered = try await attestor.discoverRouter(requiresHPKEKey: true)
+
+        let router = try XCTUnwrap(discovered, "No router from Tinfoil's endpoint verified.")
+        XCTAssertFalse(router.host.isEmpty)
+        XCTAssertEqual(router.report.metadata.host, router.host)
+        XCTAssertEqual(router.report.verifiedFacts?.configRepo, TinfoilConstants.defaultGithubRepo)
+    }
+
 }

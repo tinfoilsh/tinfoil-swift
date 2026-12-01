@@ -45,7 +45,7 @@ final class DocumentationExamplesTests: XCTestCase {
         _ = try await RouterHTTPClient(options: .init(
             transport: .ehbp(proxyURL: origin.appendingPathComponent("proxy")),
             fetchAttestation: .relay(origin),
-            fetchRouterList: .relay(origin)
+            fetchRouterAttestation: .relay(origin)
         ))
     }
 

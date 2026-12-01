@@ -14,25 +14,32 @@ import FoundationNetworking
 public final class RouterHTTPClient: Sendable {
     let connection: EnclaveConnection
 
-    /// Picks the first router of the list, in a random order, that verifies,
-    /// and otherwise the fallback router, and verifies it. Routers are tried
-    /// for at most 30 seconds before falling back, and each call discovers
-    /// again, whatever the options. The configuration is checked before any
-    /// network I/O. Without a non-empty `userCacheSecret`, the client uses
-    /// the secret that is generated once per process; when it can't be
-    /// generated, this throws `SecureRandomError`, before any network I/O.
+    /// Picks the first candidate router that verifies, and otherwise the
+    /// fallback router, `inference.tinfoil.sh`, and verifies it. Candidates
+    /// come from `https://atc.tinfoil.sh/router-attestation`, or from the
+    /// `fetchRouterAttestation` option, each together with its attestation
+    /// document for a fresh nonce; a candidate that fails verification is
+    /// excluded from the next fetch. A fetch that fails ends discovery with
+    /// the fallback, as do 30 seconds of discovery. When the caller is
+    /// cancelled, this throws `CancellationError` rather than fall back.
+    /// Each call discovers again, whatever the options; the client then
+    /// verifies the router that it chose again by itself, without
+    /// discovery. The configuration is checked before any network I/O.
+    /// Without a non-empty `userCacheSecret`, the client uses the secret that
+    /// is generated once per process; when it can't be generated, this
+    /// throws `SecureRandomError`, before any network I/O.
     ///
     /// - Parameter options: The client's options; each one's default applies
     ///   when it is not set
     public convenience init(options: RouterOptions = RouterOptions()) async throws {
         try options.fetchAttestation?.relayURL.map { try EnclaveConnection.validateRelayURL($0) }
-        try options.fetchRouterList?.relayURL.map { try EnclaveConnection.validateRelayURL($0) }
+        try options.fetchRouterAttestation?.relayURL.map { try EnclaveConnection.validateRelayURL($0) }
         try await self.init(verifying: EnclaveConnection.router(
             attestor: Attestor(
                 verifier: try GoAttestationVerifier(trust: nil, policy: options.policy),
                 verificationCheck: options.verificationCheck,
                 fetchAttestation: options.fetchAttestation,
-                fetchRouterList: options.fetchRouterList
+                fetchRouterAttestation: options.fetchRouterAttestation ?? .tinfoil
             ),
             transportMode: options.transport.mode,
             baseURL: options.transport.proxyURL,

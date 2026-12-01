@@ -47,19 +47,24 @@ final class TinfoilIntegrationTests: XCTestCase {
         }
     }
 
-    func testCreateFailsWhenTheAttestationRelayIsUnreachable() async {
+    /// Discovery's candidates come with their documents, so the attestation
+    /// relay serves the fallback's verification and every later verification
+    /// of the chosen router, and fails each of them when it is unreachable.
+    func testAnUnreachableAttestationRelayFailsTheVerificationsThatItServes() async throws {
+        try requireLiveIntegration()
         do {
-            _ = try await OpenAIClient(
-                httpClient: RouterHTTPClient(
-                    options: .init(
-                        userCacheSecret: "test-secret",
-                        fetchAttestation: .relay(URL(string: "http://127.0.0.1:9")!)
-                    )
-                ),
-                apiKey: "test-key"
-            )
-            XCTFail("Attestation through an unreachable relay must fail")
+            let client = try await RouterHTTPClient(options: .init(
+                userCacheSecret: "test-secret",
+                fetchAttestation: .relay(URL(string: "http://127.0.0.1:9")!)
+            ))
+            do {
+                _ = try await client.reverify()
+                XCTFail("Re-verification through an unreachable relay must fail")
+            } catch TinfoilError.networkError {
+            }
         } catch TinfoilError.networkError {
+            // Discovery fell back, and the fallback's verification went
+            // through the relay.
         } catch {
             XCTFail("expected a fetch error, got \(error)")
         }

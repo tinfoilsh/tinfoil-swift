@@ -98,9 +98,84 @@ final class FakeNetwork: @unchecked Sendable {
 
     /// A document with the given verdict, bound to the nonce in url.
     static func document(_ verdict: String, for url: URL) -> String {
-        let nonce = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-            .queryItems?.first { $0.name == "nonce" }?.value ?? ""
-        return "\(verdict):\(nonce)"
+        "\(verdict):\(nonce(url))"
+    }
+
+    /// The `nonce` parameter of url, or "" without one
+    static func nonce(_ url: URL) -> String {
+        query(url, "nonce") ?? ""
+    }
+
+    /// The decoded value of the query parameter name of url
+    static func query(_ url: URL, _ name: String) -> String? {
+        URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == name }?.value
+    }
+}
+
+/// Stands in for Tinfoil's router attestation endpoint. It answers each
+/// request with the first of its routers that the request doesn't exclude,
+/// and that router's document for the request's nonce, which it fetches
+/// from a `FakeNetwork` as the endpoint fetches it from the router; with no
+/// router left, it answers 503. It records each request.
+final class FakeRouterEndpoint: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _requests: [URL] = []
+    private let routers: [String]
+    private let network: FakeNetwork
+    private let hanging: Bool
+
+    /// - Parameter hanging: Whether each request is recorded and then never
+    ///   answered, until it is cancelled
+    init(routers: [String], network: FakeNetwork, hanging: Bool = false) {
+        self.routers = routers
+        self.network = network
+        self.hanging = hanging
+    }
+
+    var requests: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _requests
+    }
+
+    /// The `exclude` parameter of each request, split at its commas, and
+    /// empty when the request had none
+    var exclusions: [[String]] {
+        requests.map(Self.excluded)
+    }
+
+    /// The `nonce` parameter of each request
+    var nonces: [String] {
+        requests.map(FakeNetwork.nonce)
+    }
+
+    /// Discovery's default source, Tinfoil's endpoint, served by this stand-in
+    var fetcher: RouterAttestationFetcher {
+        .tinfoil(get: { try await self.get($0) })
+    }
+
+    func get(_ url: URL) async throws -> (body: Data, response: HTTPURLResponse) {
+        lock.withLock { _requests.append(url) }
+        if hanging {
+            try await Task.sleep(nanoseconds: 60_000_000_000)
+        }
+        let excluded = Self.excluded(url)
+        guard let router = routers.first(where: { !excluded.contains($0) }) else {
+            throw TinfoilError.network("HTTP GET \(url.absoluteString): 503 Service Unavailable", status: 503)
+        }
+        let document = try network.fetch(URL(string: "https://\(router)/.well-known/tinfoil-attestation?nonce=\(FakeNetwork.nonce(url))")!)
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: [TinfoilConstants.routerHostHeader: router]
+        )!
+        return (document, response)
+    }
+
+    /// The hosts in the `exclude` parameter of url, split at its commas
+    private static func excluded(_ url: URL) -> [String] {
+        FakeNetwork.query(url, "exclude").map { $0.split(separator: ",").map(String.init) } ?? []
     }
 }
 
@@ -279,6 +354,8 @@ final class ManualClock: @unchecked Sendable {
 final class StubURLProtocol: URLProtocol {
     enum Reply {
         case response(status: Int, body: Data)
+        /// Answers with status, headers and body.
+        case headed(status: Int, headers: [String: String], body: Data)
         case redirect(to: URL)
         /// Answers with a 200 and body only after delay seconds.
         case delayed(TimeInterval, body: Data)
@@ -318,6 +395,11 @@ final class StubURLProtocol: URLProtocol {
         switch reply(request) {
         case .response(let status, let body):
             let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: body)
+            client?.urlProtocolDidFinishLoading(self)
+        case .headed(let status, let headers, let body):
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: body)
             client?.urlProtocolDidFinishLoading(self)

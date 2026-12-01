@@ -58,18 +58,18 @@ The enclave and router clients pin each TLS connection to the attested key by de
 
 ### Relays: reaching only your own origin
 
-A client normally fetches each enclave's attestation document from the enclave, and the router client fetches its list of routers from `https://atc.tinfoil.sh/routers`. To reach only your own origin, for example to keep the user's IP address from enclaves or behind a network policy that allows one host, send requests through an EHBP proxy and fetch both through relays on the same origin:
+A client normally fetches each enclave's attestation document from the enclave, and the router client fetches each candidate router, together with that router's attestation document, from `https://atc.tinfoil.sh/router-attestation`. To reach only your own origin, for example to keep the user's IP address from enclaves or behind a network policy that allows one host, send requests through an EHBP proxy and fetch both through relays on the same origin:
 
 ```swift
 let origin = URL(string: "https://app.example/tinfoil")!
 let router = try await RouterHTTPClient(options: .init(
     transport: .ehbp(proxyURL: origin.appendingPathComponent("proxy")),
     fetchAttestation: .relay(origin),
-    fetchRouterList: .relay(origin)
+    fetchRouterAttestation: .relay(origin)
 ))
 ```
 
-The attestation relay serves `GET {url}/.well-known/tinfoil-attestation?nonce={hex}&enclave={host}` by forwarding it to `https://{host}/.well-known/tinfoil-attestation?nonce={hex}` and returning the body unchanged; it should forward only to enclave hosts that you expect. The router-list relay serves `GET {url}/routers` from `https://atc.tinfoil.sh/routers`. Neither is trusted: every document is verified as a directly fetched one is, and the list only proposes routers, which discovery still verifies in a random order. With EHBP, though, a router host that the list names receives the request headers, so the list's source is trusted not to name an impostor. `AttestationFetcher { host, nonce in … }` and `RouterListFetcher { … }` take closures of your own instead.
+The attestation relay serves `GET {url}/.well-known/tinfoil-attestation?nonce={hex}&enclave={host}` by forwarding it to `https://{host}/.well-known/tinfoil-attestation?nonce={hex}` and returning the body unchanged; it should forward only to enclave hosts that you expect. The router attestation relay serves `GET {url}/router-attestation?nonce={hex}[&exclude={hosts}]` by forwarding it to `https://atc.tinfoil.sh/router-attestation` with the same query and returning the status, the body and the `Tinfoil-Router-Host` header unchanged. Neither relay is trusted to make an enclave pass: every document is verified as a directly fetched one is, and a router that the router relay proposes is only a candidate. Discovery excludes a router that fails verification from the next router fetch, and a router fetch that fails ends discovery with the fallback, `inference.tinfoil.sh`. With EHBP, though, the host that the router source pairs with a document receives the request headers, including the API key, so the router source is trusted not to pair a host with another router's document. `AttestationFetcher { host, nonce in … }` and `RouterAttestationFetcher { nonce, exclude in … }`, which returns a router's host and its document, take closures of your own instead.
 
 ### Verification policy
 

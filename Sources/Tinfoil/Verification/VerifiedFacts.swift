@@ -2,9 +2,9 @@ import Foundation
 
 /// Called once for every attempt that a client makes to verify an enclave,
 /// after the attempt's outcome is decided: the first verification, each
-/// retry, each router that discovery tries, and every later verification,
-/// whether because the attestation expired, the enclave rejected its key, or
-/// the caller asked. It receives the host of the enclave that the attempt
+/// retry, each candidate router that discovery verifies, and every later
+/// verification, whether because the attestation expired, the enclave
+/// rejected its key, or the caller asked. It receives the host of the enclave that the attempt
 /// verified and the outcome that `lastVerificationAttempt` returns for it,
 /// failed attempts included. It only observes; reject an enclave with
 /// `VerificationCheck`.
@@ -15,8 +15,8 @@ import Foundation
 public typealias VerificationCallback = @Sendable (_ host: String, _ result: Result<VerificationReport, TinfoilError>) -> Void
 
 /// Called each time an enclave's evidence verifies, with the verified facts,
-/// before the enclave is used. Throw to reject it: discovery moves to the
-/// next router; otherwise the attempt fails with
+/// before the enclave is used. Throw to reject it: discovery excludes the
+/// router and fetches another candidate; otherwise the attempt fails with
 /// `TinfoilError.attestationError` and the enclave's key is never used. It
 /// runs synchronously, so keep it fast: requests that wait on a refresh wait
 /// on it too.
@@ -41,8 +41,9 @@ public struct VerificationMetadata: Sendable, Equatable {
     /// The host, with an optional port, that the client contacted for the
     /// attestation document: for an `EnclaveHTTPClient`, its enclave, even
     /// when requests go through an EHBP proxy; for a `RouterHTTPClient`, the
-    /// router that it chose, or each router that discovery tries; and for a
-    /// `GatewayHTTPClient`, the replica. Every report that a client hands
+    /// router that it chose, or, for each candidate that discovery tries,
+    /// the host that the router attestation fetch named with its document;
+    /// and for a `GatewayHTTPClient`, the replica. Every report that a client hands
     /// out has it, including the report that a rejection's
     /// `verificationError` carries; it is nil in a report that the verifier
     /// returned to a caller directly.

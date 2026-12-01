@@ -6,8 +6,15 @@ import Foundation
 /// and check their configuration, using the stand-ins from
 /// AttestationTestDoubles.swift in place of the network and Go.
 final class EnclaveHTTPClientTests: XCTestCase {
-    private func attestor(_ network: FakeNetwork) -> Attestor {
-        Attestor(verifier: FakeVerifier(), fetch: { try network.fetch($0) }, retryDelay: 0)
+    /// - Parameter routers: The routers that Tinfoil's router endpoint
+    ///   proposes, in order, with their documents from network
+    private func attestor(_ network: FakeNetwork, routers: [String] = []) -> Attestor {
+        Attestor(
+            verifier: FakeVerifier(),
+            fetch: { try network.fetch($0) },
+            retryDelay: 0,
+            fetchRouterAttestation: FakeRouterEndpoint(routers: routers, network: network).fetcher
+        )
     }
 
     private func connection(
@@ -27,10 +34,11 @@ final class EnclaveHTTPClientTests: XCTestCase {
         _ network: FakeNetwork,
         transportMode: TransportMode = .ehbp,
         baseURL: URL? = nil,
+        routers: [String] = ["router-a.example"],
         onVerificationAttempt: VerificationCallback? = nil
     ) async throws -> RouterHTTPClient {
         try await RouterHTTPClient(verifying: EnclaveConnection.router(
-            attestor: attestor(network),
+            attestor: attestor(network, routers: routers),
             transportMode: transportMode,
             baseURL: baseURL,
             userCacheSecret: "test-secret",
@@ -39,9 +47,7 @@ final class EnclaveHTTPClientTests: XCTestCase {
     }
 
     private func approving(_ verdict: String = "ok") -> FakeNetwork {
-        FakeNetwork { url, _ in
-            url == TinfoilConstants.routerListURL ? #"["router-a.example"]"# : FakeNetwork.document(verdict, for: url)
-        }
+        FakeNetwork { url, _ in FakeNetwork.document(verdict, for: url) }
     }
 
     private func assertConfigurationError(_ body: () throws -> Any, file: StaticString = #filePath, line: UInt = #line) {
@@ -110,20 +116,17 @@ final class EnclaveHTTPClientTests: XCTestCase {
         _ = try await client.reverify()
         XCTAssertEqual(
             network.urls.map(\.host),
-            ["atc.tinfoil.sh", "router-a.example", "router-a.example"],
-            "Later verifications stay with the router."
+            ["router-a.example", "router-a.example"],
+            "Later verifications stay with the router, fetched directly from it."
         )
     }
 
     func testTheFallbackRouterIsVerifiedBeforeItIsReturned() async throws {
         let network = FakeNetwork { url, previous in
-            if url == TinfoilConstants.routerListURL {
-                throw TinfoilError.network("unavailable")
-            }
-            return FakeNetwork.document(previous == 0 ? "reject" : "ok", for: url)
+            FakeNetwork.document(previous == 0 ? "reject" : "ok", for: url)
         }
 
-        let client = try await router(network)
+        let client = try await router(network, routers: [])
 
         XCTAssertEqual(client.enclave, TinfoilConstants.fallbackEnclave)
         let current = await client.lastVerificationAttempt
@@ -271,7 +274,10 @@ final class EnclaveHTTPClientTests: XCTestCase {
                 _ = try await RouterHTTPClient(options: .init(
                     transport: transport,
                     fetchAttestation: AttestationFetcher { _, _ in throw TinfoilError.network("no network in this test") },
-                    fetchRouterList: RouterListFetcher { XCTFail("discovery ran despite a refused proxy URL"); return [] }
+                    fetchRouterAttestation: RouterAttestationFetcher { _, _ in
+                        XCTFail("discovery ran despite a refused proxy URL")
+                        throw TinfoilError.network("no network in this test")
+                    }
                 ))
                 XCTFail("\(url) must be refused")
             } catch TinfoilError.configurationError {
@@ -496,10 +502,15 @@ final class EnclaveHTTPClientTests: XCTestCase {
 
     func testAFailedRouterReverifyVerifiesTheSameRouterAgain() async throws {
         let verdict = Verdict("ok")
-        let network = FakeNetwork { url, _ in
-            url == TinfoilConstants.routerListURL ? #"["router-a.example"]"# : FakeNetwork.document(verdict.value, for: url)
-        }
-        let client = try await router(network)
+        let network = FakeNetwork { url, _ in FakeNetwork.document(verdict.value, for: url) }
+        let endpoint = FakeRouterEndpoint(routers: ["router-a.example"], network: network)
+        let client = try await RouterHTTPClient(verifying: EnclaveConnection.router(
+            attestor: Attestor(verifier: FakeVerifier(), fetch: { try network.fetch($0) }, retryDelay: 0, fetchRouterAttestation: endpoint.fetcher),
+            transportMode: .ehbp,
+            baseURL: nil,
+            userCacheSecret: "test-secret",
+            onVerificationAttempt: nil
+        ))
         let first = await client.lastVerificationAttempt?.report
         XCTAssertNotNil(first)
 
@@ -514,7 +525,7 @@ final class EnclaveHTTPClientTests: XCTestCase {
 
         verdict.value = "ok"
         _ = try await client.ensureVerified()
-        XCTAssertEqual(network.urls.filter { $0 == TinfoilConstants.routerListURL }.count, 1, "Discovery doesn't run again.")
-        XCTAssertEqual(Set(network.urls.compactMap(\.host)), ["atc.tinfoil.sh", "router-a.example"])
+        XCTAssertEqual(endpoint.requests.count, 1, "Discovery doesn't run again.")
+        XCTAssertEqual(Set(network.urls.compactMap(\.host)), ["router-a.example"])
     }
 }

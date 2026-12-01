@@ -55,21 +55,28 @@ public struct RouterOptions: Sendable {
     /// user ID or API key.
     public var userCacheSecret: String?
     /// Called with the verified facts each time a router's evidence
-    /// verifies, before its keys are used; throw to reject it, and discovery
-    /// moves to the next router.
+    /// verifies, before its keys are used; throw to reject it. During
+    /// discovery, the router is then excluded and another candidate is
+    /// fetched.
     public var verificationCheck: VerificationCheck?
-    /// How routers' attestation documents are obtained: for each router that
-    /// discovery tries, for the fallback router, and for every later
-    /// verification; nil fetches them directly from each router. Use
-    /// `.relay(_:)` to fetch them through a relay.
+    /// How routers' attestation documents are obtained for the fallback
+    /// router and for every verification of the chosen router after
+    /// discovery; nil fetches them directly from the router. Use
+    /// `.relay(_:)` to fetch them through a relay. The documents of the
+    /// candidates that discovery tries come from `fetchRouterAttestation`
+    /// instead.
     public var fetchAttestation: AttestationFetcher?
-    /// How the list of candidate routers is obtained; nil fetches Tinfoil's,
-    /// from `https://atc.tinfoil.sh/routers`. Use `.relay(_:)` to fetch it
-    /// through a relay. Discovery runs whichever list it gets.
-    public var fetchRouterList: RouterListFetcher?
+    /// How discovery obtains each candidate router together with its
+    /// attestation document; nil fetches them from
+    /// `https://atc.tinfoil.sh/router-attestation`. Use `.relay(_:)` to fetch
+    /// them through a relay. Discovery verifies each candidate whatever its
+    /// source, excludes the ones that fail from the next fetch, and falls
+    /// back to `inference.tinfoil.sh`. See `RouterAttestationFetcher` for
+    /// what the router source is trusted with.
+    public var fetchRouterAttestation: RouterAttestationFetcher?
     /// Called once for every attempt to verify a router, with the router's
-    /// host and the attempt's report or error: for each router that
-    /// discovery tries, including the fallback, and for the chosen router
+    /// host and the attempt's report or error: for each candidate that
+    /// discovery verifies, for the fallback, and for the chosen router
     /// whenever the client verifies it again. It only observes.
     /// `VerificationCallback` describes when it runs.
     public var onVerificationAttempt: VerificationCallback?
@@ -80,7 +87,7 @@ public struct RouterOptions: Sendable {
         userCacheSecret: String? = nil,
         verificationCheck: VerificationCheck? = nil,
         fetchAttestation: AttestationFetcher? = nil,
-        fetchRouterList: RouterListFetcher? = nil,
+        fetchRouterAttestation: RouterAttestationFetcher? = nil,
         onVerificationAttempt: VerificationCallback? = nil
     ) {
         self.transport = transport
@@ -88,7 +95,7 @@ public struct RouterOptions: Sendable {
         self.userCacheSecret = userCacheSecret
         self.verificationCheck = verificationCheck
         self.fetchAttestation = fetchAttestation
-        self.fetchRouterList = fetchRouterList
+        self.fetchRouterAttestation = fetchRouterAttestation
         self.onVerificationAttempt = onVerificationAttempt
     }
 }

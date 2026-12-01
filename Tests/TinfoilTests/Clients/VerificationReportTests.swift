@@ -45,9 +45,6 @@ final class VerificationReportTests: XCTestCase {
     /// one from then on
     private func serving(_ verdicts: String...) -> FakeNetwork {
         FakeNetwork { url, previous in
-            if url == TinfoilConstants.routerListURL {
-                return #"["router-a.example","router-b.example"]"#
-            }
             let verdict = verdicts[min(previous, verdicts.count - 1)]
             if verdict == "offline" {
                 throw TinfoilError.network("attestation source unreachable")
@@ -198,15 +195,12 @@ final class VerificationReportTests: XCTestCase {
     func testDiscoveryReportsEachRouterThatItTries() async throws {
         let attempts = Recorder<Attempt>()
         let network = FakeNetwork { url, _ in
-            switch url.host {
-            case "atc.tinfoil.sh": return #"["router-a.example","router-b.example"]"#
-            case "router-a.example": return FakeNetwork.document("reject", for: url)
-            default: return FakeNetwork.document("ok", for: url)
-            }
+            FakeNetwork.document(url.host == "router-a.example" ? "reject" : "ok", for: url)
         }
+        let endpoint = FakeRouterEndpoint(routers: ["router-a.example", "router-b.example"], network: network)
 
         let client = try await RouterHTTPClient(verifying: EnclaveConnection.router(
-            attestor: Attestor(verifier: FakeVerifier(), fetch: { try network.fetch($0) }, retryDelay: 0, shuffle: { $0 }),
+            attestor: Attestor(verifier: FakeVerifier(), fetch: { try network.fetch($0) }, retryDelay: 0, fetchRouterAttestation: endpoint.fetcher),
             transportMode: .tls,
             baseURL: nil,
             userCacheSecret: "test-secret",
@@ -225,15 +219,11 @@ final class VerificationReportTests: XCTestCase {
 
     func testTheFallbackRouterIsReportedWithItsHost() async throws {
         let attempts = Recorder<Attempt>()
-        let network = FakeNetwork { url, _ in
-            if url == TinfoilConstants.routerListURL {
-                throw TinfoilError.network("unavailable")
-            }
-            return FakeNetwork.document("ok", for: url)
-        }
+        let network = FakeNetwork { url, _ in FakeNetwork.document("ok", for: url) }
+        let unavailable = RouterAttestationFetcher { _, _ in throw TinfoilError.network("unavailable") }
 
         _ = try await RouterHTTPClient(verifying: EnclaveConnection.router(
-            attestor: Attestor(verifier: FakeVerifier(), fetch: { try network.fetch($0) }, retryDelay: 0),
+            attestor: Attestor(verifier: FakeVerifier(), fetch: { try network.fetch($0) }, retryDelay: 0, fetchRouterAttestation: unavailable),
             transportMode: .tls,
             baseURL: nil,
             userCacheSecret: "test-secret",
