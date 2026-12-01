@@ -180,7 +180,8 @@ public struct RouterAttestationFetcher: Sendable {
     /// caller. It takes a `2xx` response's body as the document and its
     /// `Tinfoil-Router-Host` header as the router's host, and applies the
     /// bounds of a direct fetch: 30 seconds, 32 MiB, and no redirect to a URL
-    /// that isn't HTTPS.
+    /// that isn't HTTPS. A missing, repeated or invalid `Tinfoil-Router-Host`
+    /// header is a failed fetch, which ends discovery with the fallback.
     ///
     /// - Parameter url: The relay's base URL, under the rules of
     ///   `AttestationFetcher.relay(_:)`. It is refused when a client is
@@ -229,9 +230,10 @@ public struct RouterAttestationFetcher: Sendable {
     }
 
     /// The router that a router attestation response names in its
-    /// `Tinfoil-Router-Host` header. A missing header, or one that isn't a
-    /// host with an optional port, is a network error, as a response that
-    /// can't be used is.
+    /// `Tinfoil-Router-Host` header. A missing, repeated or invalid header is
+    /// a network error, as a response that can't be used is. Foundation folds
+    /// a repeated header into one comma-separated value, which is not a host
+    /// with an optional port, so the host check refuses it.
     static func routerHost(of response: HTTPURLResponse) throws -> String {
         guard let host = response.value(forHTTPHeaderField: TinfoilConstants.routerHostHeader), !host.isEmpty else {
             throw TinfoilError.network("the router attestation response names no router: missing \(TinfoilConstants.routerHostHeader) header")
@@ -277,9 +279,14 @@ public struct RouterAttestationFetcher: Sendable {
 
 /// Whether host is a host name or IP address, with an optional port, that
 /// forms an `https` origin with nothing else: no scheme, user information,
-/// path, query or fragment.
+/// path, query, fragment or other character that no host name contains.
 func isHostWithOptionalPort(_ host: String) -> Bool {
+    // Only the characters of a host name, an IP address and a port. URL
+    // syntax would also accept sub-delimiters such as "," in a host, which
+    // no DNS name or address contains, and which a repeated header folded
+    // into one value would carry.
     guard !host.isEmpty,
+          host.unicodeScalars.allSatisfy({ CharacterSet.hostCharacters.contains($0) }),
           let components = URLComponents(string: "https://" + host),
           let name = components.percentEncodedHost, !name.isEmpty,
           components.user == nil, components.password == nil,
@@ -303,6 +310,9 @@ func joined(_ base: URL, path: String) -> String {
 }
 
 private extension CharacterSet {
+    /// The characters of a host name, an IP address in brackets and a port
+    static let hostCharacters = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-.:[]")
+
     /// RFC 3986 unreserved characters, which a query value carries unescaped
     static let queryValueUnreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 }

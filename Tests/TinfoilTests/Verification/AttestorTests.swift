@@ -203,7 +203,7 @@ final class AttestorTests: XCTestCase {
             }),
         ]
         for host in ["", "https://router-a.example", "router-a.example/", "router-a.example/path", "user@router-a.example",
-                     "router-a.example?x=1", "router-a.example#f", "router a.example", "router-a.example:port", ":443"] {
+                     "router-a.example?x=1", "router-a.example#f", "router a.example", "router-a.example:port", ":443", "router-a.example;x", "router%2Da.example"] {
             replies.append(("host \"\(host)\"", { url in (ok(url), respond(url, [TinfoilConstants.routerHostHeader: host])) }))
         }
         for (name, get) in replies {
@@ -217,6 +217,27 @@ final class AttestorTests: XCTestCase {
 
             XCTAssertNil(discovered, "\(name): the fallback serves.")
             XCTAssertEqual(requests.values.count, 1, "\(name): a failed fetch is not followed by another.")
+        }
+    }
+
+    /// Foundation folds a repeated `Tinfoil-Router-Host` header into one
+    /// comma-separated value, which names no single router, so the response
+    /// is a failed fetch.
+    func testARepeatedRouterHostHeaderIsAFailedFetch() async throws {
+        for folded in ["router-a.example, router-b.example", "router-a.example, router-a.example", "router-a.example,router-b.example"] {
+            let requests = Recorder<URL>()
+            let attestor = attestor(FakeVerifier(), routers(), fetchRouterAttestation: .tinfoil { url in
+                requests.record(url)
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [TinfoilConstants.routerHostHeader: folded])!
+                return (Data(FakeNetwork.document("ok", for: url).utf8), response)
+            })
+            let attempts = Recorder<String>()
+
+            let discovered = try await attestor.discoverRouter(onVerificationAttempt: { host, _ in attempts.record(host) })
+
+            XCTAssertNil(discovered, "\(folded): the fallback serves.")
+            XCTAssertEqual(requests.values.count, 1, "\(folded): a failed fetch is not followed by another.")
+            XCTAssertTrue(attempts.values.isEmpty, "\(folded): no candidate is verified.")
         }
     }
 
