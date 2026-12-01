@@ -203,7 +203,7 @@ final class AttestorTests: XCTestCase {
             }),
         ]
         for host in ["", "https://router-a.example", "router-a.example/", "router-a.example/path", "user@router-a.example",
-                     "router-a.example?x=1", "router-a.example#f", "router a.example", "router-a.example:port", ":443", "router-a.example;x", "router%2Da.example"] {
+                     "router-a.example?x=1", "router-a.example#f", "router a.example", "router-a.example:port", ":443", "router-a.example,"] {
             replies.append(("host \"\(host)\"", { url in (ok(url), respond(url, [TinfoilConstants.routerHostHeader: host])) }))
         }
         for (name, get) in replies {
@@ -242,7 +242,7 @@ final class AttestorTests: XCTestCase {
     }
 
     func testAHostWithAPortIsAValidCandidate() async throws {
-        for host in ["router-a.example:8443", "127.0.0.1:8443", "[::1]:8443", "ROUTER-A.example"] {
+        for host in ["router-a.example:8443", "127.0.0.1:8443", "[::1]:8443", "[fe80::1%25en0]:8443", "ROUTER-A.example"] {
             let network = routers()
             let attestor = attestor(FakeVerifier(), network, fetchRouterAttestation: RouterAttestationFetcher { nonce, _ in
                 (host, Data("ok:\(nonce.hexString)".utf8))

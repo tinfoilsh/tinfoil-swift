@@ -279,14 +279,12 @@ public struct RouterAttestationFetcher: Sendable {
 
 /// Whether host is a host name or IP address, with an optional port, that
 /// forms an `https` origin with nothing else: no scheme, user information,
-/// path, query, fragment or other character that no host name contains.
+/// path, query, fragment or comma.
 func isHostWithOptionalPort(_ host: String) -> Bool {
-    // Only the characters of a host name, an IP address and a port. URL
-    // syntax would also accept sub-delimiters such as "," in a host, which
-    // no DNS name or address contains, and which a repeated header folded
-    // into one value would carry.
-    guard !host.isEmpty,
-          host.unicodeScalars.allSatisfy({ CharacterSet.hostCharacters.contains($0) }),
+    // URL syntax accepts "," in a host as a sub-delimiter, but no host name
+    // or address contains one, and a repeated header that Foundation folded
+    // into one value does.
+    guard !host.isEmpty, !host.contains(","),
           let components = URLComponents(string: "https://" + host),
           let name = components.percentEncodedHost, !name.isEmpty,
           components.user == nil, components.password == nil,
@@ -310,9 +308,6 @@ func joined(_ base: URL, path: String) -> String {
 }
 
 private extension CharacterSet {
-    /// The characters of a host name, an IP address in brackets and a port
-    static let hostCharacters = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-.:[]")
-
     /// RFC 3986 unreserved characters, which a query value carries unescaped
     static let queryValueUnreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 }
