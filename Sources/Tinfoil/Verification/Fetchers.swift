@@ -123,8 +123,9 @@ public struct AttestationFetcher: Sendable {
 /// letters, digits and "-" in labels separated by single dots, whose last
 /// label is neither all digits nor starts with "0x"; an IPv4 address in
 /// dotted-decimal form without leading zeros; or an IPv6 address in brackets
-/// in its canonical RFC 5952 form with no zone. It is optionally followed by
-/// ":" and a port from 1 to 65535 with no leading zero, so that each router
+/// in its canonical RFC 5952 form with no zone that isn't IPv4-mapped. It is
+/// optionally followed by ":" and a port from 1 to 65535 with no leading
+/// zero, other than the default, 443, which is left out, so that each router
 /// has one spelling. Discovery
 /// verifies the document against the nonce as the document of that host, so
 /// the fetcher only proposes a candidate: it can make verification fail, but
@@ -291,8 +292,9 @@ public struct RouterAttestationFetcher: Sendable {
 /// which must be an IPv4 address in dotted-decimal form without leading
 /// zeros when its last label is all digits or starts with "0x"; or an IPv6
 /// address in brackets in its canonical RFC 5952 form (compared without
-/// regard to case) with no zone; either optionally followed by ":" and a
-/// port from 1 to 65535 with no leading zero. Nothing else, such as
+/// regard to case) with no zone that isn't IPv4-mapped; either optionally
+/// followed by ":" and a port from 1 to 65535 with no leading zero, other
+/// than the default, 443. Nothing else, such as
 /// percent-encoding, a comma or a trailing dot, is accepted, so that a
 /// router that discovery excluded can't come back under another spelling.
 func isRouterHost(_ host: String) -> Bool {
@@ -343,20 +345,19 @@ private func isDigits(_ text: Substring) -> Bool {
 }
 
 /// Whether text is a port from 1 to 65535 in decimal digits with no leading
-/// zero
+/// zero, other than 443, the default, which a router host leaves out
 private func isPort(_ text: Substring) -> Bool {
     guard (1...5).contains(text.utf8.count), text.first != "0", isDigits(text),
           let port = Int(text)
     else {
         return false
     }
-    return port <= 65535
+    return port <= 65535 && port != 443
 }
 
 /// The canonical RFC 5952 text form of the IPv6 address in text, which has
-/// no brackets, or nil when text is not an IPv6 address without a zone. It
-/// writes an IPv4-mapped address as "::ffff:" and a dotted IPv4 address, as
-/// tinfoil-go does.
+/// no brackets, or nil when text is not an IPv6 address without a zone, or
+/// is an IPv4-mapped address, which platforms write in different forms.
 private func canonicalIPv6(_ text: String) -> String? {
     guard !text.contains("%") else {
         return nil
@@ -367,7 +368,7 @@ private func canonicalIPv6(_ text: String) -> String? {
     }
     let bytes = withUnsafeBytes(of: &address) { Array($0) }
     if bytes[0..<10].allSatisfy({ $0 == 0 }), bytes[10] == 0xff, bytes[11] == 0xff {
-        return "::ffff:" + bytes[12...].map(String.init).joined(separator: ".")
+        return nil
     }
     let groups = (0..<8).map { Int(bytes[2 * $0]) << 8 | Int(bytes[2 * $0 + 1]) }
     // The longest run of at least two zero groups, the first if several tie,

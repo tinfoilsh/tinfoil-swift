@@ -244,8 +244,8 @@ final class AttestorTests: XCTestCase {
     /// Each router has one spelling, so that an excluded router can't come
     /// back under another.
     func testOnlyOneSpellingOfARouterHostIsAccepted() {
-        for host in ["router.example", "ROUTER.example", "router.example:8443", "a", "192.0.2.1", "192.0.2.1:443",
-                     "[2001:db8::1]", "[2001:DB8::1]:443", "[::1]", "[::ffff:192.0.2.1]", "[2001:db8:0:1:1:1:1:1]",
+        for host in ["router.example", "ROUTER.example", "router.example:8443", "a", "192.0.2.1", "192.0.2.1:8443",
+                     "[2001:db8::1]", "[2001:DB8::1]:8443", "[::1]", "[2001:db8:0:1:1:1:1:1]", "a.example:444", "a.example:4430",
                      String(repeating: "a", count: 63) + ".example", "router.example:65535", "router.example:1",
                      "0.0.0.0", "255.255.255.255", "1x.example", "a.0b"] {
             XCTAssertTrue(isRouterHost(host), "\(host) should be accepted")
@@ -257,14 +257,15 @@ final class AttestorTests: XCTestCase {
                      "user@a.example", "a.example?q", "a.example#f", "[fe80::1%25en0]", "[fe80::1%en0]", "[2001:0db8::1]",
                      "[2001:db8:0:0:0:0:0:1]", "[192.0.2.1]", "[::1", "[::1]x", "[::1]:0", "a.example:", "a.example:0",
                      "a.example:0443", "a.example:65536", "a.example:+443", "a:b:c", String(repeating: "a", count: 64) + ".example",
-                     longName, "[2001:db8::0:1]", "[2001:db8:0::1:1:1:1:1]", "[::ffff:c000:201]", "routér.example",
+                     longName, "[2001:db8::0:1]", "[2001:db8:0::1:1:1:1:1]", "routér.example",
+                     "a.example:443", "[::1]:443", "192.0.2.1:443", "[::ffff:192.0.2.1]", "[::ffff:c000:201]", "[::FFFF:192.0.2.1]:8443",
                      "127.1", "127.000.0.1", "256.0.0.1", "1.2.3.4.5", "0x7f.0.0.1", "a.0x7f", "a.0X7F", "a.123", "01.2.3.4"] {
             XCTAssertFalse(isRouterHost(host), "\(host) should be refused")
         }
     }
 
     func testAHostWithAPortIsAValidCandidate() async throws {
-        for host in ["router-a.example:8443", "127.0.0.1:8443", "[::1]:8443", "[2001:DB8::1]:443", "ROUTER-A.example"] {
+        for host in ["router-a.example:8443", "127.0.0.1:8443", "[::1]:8443", "[2001:DB8::1]:8443", "ROUTER-A.example"] {
             let network = routers()
             let attestor = attestor(FakeVerifier(), network, fetchRouterAttestation: RouterAttestationFetcher { nonce, _ in
                 (host, Data("ok:\(nonce.hexString)".utf8))
