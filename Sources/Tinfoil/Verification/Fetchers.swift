@@ -286,7 +286,9 @@ public struct RouterAttestationFetcher: Sendable {
 /// Whether host is a router host in its one accepted spelling: a DNS name or
 /// IPv4 address of ASCII letters, digits and "-", in labels of 1 to 63
 /// characters separated by single dots and at most 253 characters in all,
-/// or an IPv6 address in brackets in its canonical RFC 5952 form (compared
+/// whose last label, if it is all digits or starts with "0x", makes it an
+/// IPv4 address in dotted-decimal form without leading zeros, or an IPv6
+/// address in brackets in its canonical RFC 5952 form (compared
 /// without regard to case) with no zone, either optionally followed by ":"
 /// and a port from 1 to 65535 with no leading zero. Nothing else, such as
 /// percent-encoding, a comma or a trailing dot, is accepted, so that a
@@ -313,18 +315,35 @@ func isRouterHost(_ host: String) -> Bool {
     guard name.utf8.count <= 253 else {
         return false
     }
-    return name.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { label in
+    let labels = name.split(separator: ".", omittingEmptySubsequences: false)
+    let wellFormed = labels.allSatisfy { label in
         (1...63).contains(label.utf8.count) && label.unicodeScalars.allSatisfy { scalar in
             scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || scalar == "-")
         }
     }
+    guard wellFormed, let last = labels.last else {
+        return false
+    }
+    // URL parsers read a name whose last label is a number, or starts with
+    // "0x", as an IPv4 address that has several spellings, such as "127.1",
+    // so such a name must be an IPv4 address in dotted-decimal form.
+    if isDigits(last) || last.lowercased().hasPrefix("0x") {
+        return labels.count == 4 && labels.allSatisfy { label in
+            isDigits(label) && (label == "0" || label.first != "0") && label.utf8.count <= 3 && Int(label)! <= 255
+        }
+    }
+    return true
+}
+
+/// Whether text is one or more ASCII decimal digits
+private func isDigits(_ text: Substring) -> Bool {
+    !text.isEmpty && text.utf8.allSatisfy { $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }
 }
 
 /// Whether text is a port from 1 to 65535 in decimal digits with no leading
 /// zero
 private func isPort(_ text: Substring) -> Bool {
-    guard (1...5).contains(text.utf8.count), text.first != "0",
-          text.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }),
+    guard (1...5).contains(text.utf8.count), text.first != "0", isDigits(text),
           let port = Int(text)
     else {
         return false
