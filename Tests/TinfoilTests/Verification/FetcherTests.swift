@@ -113,6 +113,28 @@ final class FetcherTests: XCTestCase {
         }
     }
 
+    /// The router source sets the host, so an error message that names an
+    /// invalid one quotes only its start.
+    func testAnInvalidRouterHostIsQuotedOnlyInPart() async {
+        let host = String(repeating: "a/", count: 512 * 1024)
+        let relayed = RouterAttestationFetcher.relay(URL(string: "https://app.example")!) { url in
+            (Data("document".utf8), Self.routerResponse(url, host: host))
+        }
+        let returned = RouterAttestationFetcher { _, _ in (host, Data("document".utf8)) }
+        for (name, routers) in [("relayed", relayed), ("returned", returned)] {
+            do {
+                _ = try await routers(nonce: nonce, exclude: [])
+                XCTFail("\(name): a host with a path is not a router host")
+            } catch TinfoilError.networkError(let details) {
+                XCTAssertLessThan(details.message.utf8.count, 1024, name)
+                XCTAssertTrue(details.message.contains(String(host.prefix(256)) + "…"), name)
+            } catch {
+                XCTFail("\(name): expected a network error, got \(error)")
+            }
+        }
+        XCTAssertEqual(quotedRouterHost("router-a.example/path"), "router-a.example/path", "A short host is quoted whole.")
+    }
+
     private func stubbedFetcher() -> DocumentFetcher {
         DocumentFetcher {
             let configuration = URLSessionConfiguration.ephemeral

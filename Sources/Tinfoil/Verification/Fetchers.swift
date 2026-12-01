@@ -248,7 +248,7 @@ public struct RouterAttestationFetcher: Sendable {
             throw TinfoilError.network("the router attestation response names no router: missing \(TinfoilConstants.routerHostHeader) header")
         }
         guard isRouterHost(host) else {
-            throw TinfoilError.network("the router attestation response names an invalid router host \"\(host)\"")
+            throw TinfoilError.network("the router attestation response names an invalid router host \"\(quotedRouterHost(host))\"")
         }
         return host
     }
@@ -274,7 +274,7 @@ public struct RouterAttestationFetcher: Sendable {
         }
         let (host, document) = fetched
         guard isRouterHost(host) else {
-            throw TinfoilError.network("the router attestation fetch named an invalid router host \"\(host)\"")
+            throw TinfoilError.network("the router attestation fetch named an invalid router host \"\(quotedRouterHost(host))\"")
         }
         guard !exclude.contains(where: { $0.caseInsensitiveCompare(host) == .orderedSame }) else {
             throw TinfoilError.network("the router attestation fetch named \(host), which discovery excluded")
@@ -284,6 +284,19 @@ public struct RouterAttestationFetcher: Sendable {
         }
         return (host, document)
     }
+}
+
+/// The start of an invalid router host, for an error message. The host comes
+/// from the router source and can be as long as a response header, so the
+/// message quotes only its first 256 Unicode scalars, followed by "…" when
+/// it is longer.
+func quotedRouterHost(_ host: String) -> String {
+    let quoted = 256
+    let scalars = host.unicodeScalars
+    guard let end = scalars.index(scalars.startIndex, offsetBy: quoted, limitedBy: scalars.endIndex), end != scalars.endIndex else {
+        return host
+    }
+    return String(scalars[..<end]) + "…"
 }
 
 /// Whether host is a router host in its one accepted spelling: a DNS name or
