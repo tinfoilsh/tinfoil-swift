@@ -210,7 +210,9 @@ final class GatewayClientTests: XCTestCase {
             catalog: { catalog }
         ))
         let models = try await client.models()
-        let model = try XCTUnwrap(models.first, "the gateway's catalog lists no routable model")
+        guard let model = models.first else {
+            throw XCTSkip("the gateway's catalog lists no model that the client serves")
+        }
 
         let report = try await client.ensureVerified(model: model)
         let verification = try XCTUnwrap(report.verifiedFacts)
@@ -247,7 +249,10 @@ final class GatewayClientTests: XCTestCase {
         ))
         let client = try OpenAIClient(httpClient: gateway, apiKey: apiKey)
         let models = try await gateway.models()
-        let model = try XCTUnwrap(models.first { $0.contains("llama") || $0.contains("gpt-oss") } ?? models.first)
+        let chatModels = try await liveChatModels()
+        guard let model = models.first(where: { chatModels.contains($0) }) else {
+            throw XCTSkip("the gateway's catalog lists no chat model that the client serves")
+        }
         let result = try await client.chats(query: ChatQuery(
             messages: [.user(.init(content: .string("Reply with the single word: ready")))],
             model: model
