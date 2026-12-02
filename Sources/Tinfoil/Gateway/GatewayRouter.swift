@@ -37,9 +37,10 @@ public struct ReplicaVerification: Sendable, Equatable {
     /// The model names requests to the replica gave, sorted. They are what
     /// the caller asked for, not attested identities.
     public let models: [String]
-    /// The repository the replica was verified against
+    /// The repository or project the replica was verified against
     public let reference: String
-    /// The model whose pin the replica was verified under
+    /// The model whose pin the replica was verified under, or the model
+    /// without a pin that it was verified for
     public let pinnedModel: String
     /// The report of the replica's verification that requests are bound to
     /// now, following the rule of `EnclaveHTTPClient.currentVerification`
@@ -84,9 +85,9 @@ extension EnclaveConnection: GatewayReplica {
     }
 }
 
-/// The pinned models, which are the only ones that the gateway client
-/// serves, and the repository and trust policy that each one's replicas are
-/// verified against
+/// The pinned models and the repository and trust policy that each one's
+/// replicas are verified against, and the policy for the other models, which
+/// are served from the catalog's trusted projects
 struct GatewayPolicy: Sendable {
     struct Pin: Sendable {
         let repo: String
@@ -94,15 +95,15 @@ struct GatewayPolicy: Sendable {
     }
 
     let pins: [String: Pin]
+    /// The policy for models without a pin
+    let attestor: Attestor
 
     /// - Parameters:
     ///   - pins: Each pinned model's repository and its own policy, or nil
-    ///     to inherit `attestor`; at least one is required
-    ///   - attestor: The policy for the pins that set none
+    ///     to inherit `attestor`
+    ///   - attestor: The policy for models without a pin and for the pins
+    ///     that set none
     init(pins: [String: (repo: String, attestor: Attestor?)], attestor: Attestor) throws {
-        if pins.isEmpty {
-            throw TinfoilError.configuration("a gateway client requires at least one model pin")
-        }
         var checked: [String: Pin] = [:]
         for (model, pin) in pins {
             let pinAttestor = pin.attestor ?? attestor
@@ -119,15 +120,21 @@ struct GatewayPolicy: Sendable {
             checked[model] = Pin(repo: pin.repo, attestor: pinAttestor)
         }
         self.pins = checked
+        self.attestor = attestor
     }
 
     /// The hosts that serve model and the replica, without its host, that a
     /// request for it is verified as
     func resolve(_ model: String, in catalog: Catalog) throws -> (hosts: [String], replica: GatewayRouter.Replica) {
         guard let pin = pins[model] else {
-            throw TinfoilError.configuration("model \"\(model)\" is not pinned")
+            guard let entry = catalog[model], entry.hasTrustedProject else {
+                throw TinfoilError.configuration(
+                    "model \"\(model)\" is not pinned and has no valid bare \(GatewayCatalog.trustedProjectNamespace) project with replicas in the gateway catalog"
+                )
+            }
+            return (entry.hosts, GatewayRouter.Replica(host: "", reference: entry.project, pinnedModel: model))
         }
-        guard let entry = catalog[model], entry.isTrusted else {
+        guard let entry = catalog[model], entry.hasTrustedRepo else {
             throw TinfoilError.configuration(
                 "model \"\(model)\" has no valid bare \(GatewayCatalog.trustedRepoOwner) repository with replicas in the gateway catalog"
             )
@@ -139,21 +146,19 @@ struct GatewayPolicy: Sendable {
         return (entry.hosts, GatewayRouter.Replica(host: "", reference: pin.repo, pinnedModel: model))
     }
 
-    /// The policy that a replica is verified under: the policy of its pin
-    func attestor(for replica: GatewayRouter.Replica) throws -> Attestor {
-        guard let pin = pins[replica.pinnedModel] else {
-            throw TinfoilError.configuration("model \"\(replica.pinnedModel)\" is not pinned")
-        }
-        return pin.attestor
+    /// The policy that a replica is verified under: the policy of its pin,
+    /// or the gateway's without one
+    func attestor(for replica: GatewayRouter.Replica) -> Attestor {
+        pins[replica.pinnedModel]?.attestor ?? attestor
     }
 }
 
 /// Seals each request to a verified replica of the model it names. Cache
 /// prefixes keep a conversation on one replica across requests.
 actor GatewayRouter {
-    /// A replica as verified: its host, the pinned repository, and the pinned
-    /// model whose policy applies. One host can be verified under several
-    /// pins, and each is verified independently.
+    /// A replica as verified: its host, the pinned repository or the
+    /// catalog's project, and the model whose policy applies. One host can be
+    /// verified under several pins, and each is verified independently.
     struct Replica: Hashable, Sendable {
         var host: String
         let reference: String

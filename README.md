@@ -135,7 +135,7 @@ Member names are snake_case, hex is lowercase and times are RFC 3339 in UTC. A f
 
 ### Gateway (experimental)
 
-`GatewayHTTPClient` sends each request through Tinfoil's inference gateway, sealed with EHBP to a verified replica of the model that the request names. It serves only the models that are pinned to repositories with the `modelPins` option, so at least one pin is required, and a request for any other model fails with a configuration error without contacting a replica. The gateway API may change in a later release.
+`GatewayHTTPClient` sends each request through Tinfoil's inference gateway, sealed with EHBP to a verified replica of the model that the request names. It serves the models that are pinned to repositories with the `modelPins` option, and a model without a pin only from the `tinfoil-inference` config registry project that the gateway's catalog names for it; a request for any other model fails with a configuration error without contacting a replica. The gateway API may change in a later release.
 
 Its `url` option is the gateway's origin, `https://inference-gateway.tinfoil.sh/` by default, or the URL that the gateway is mounted under, as a proxy URL's path is: the catalog, the attestation relay and an `OpenAIClient`'s API path join under it.
 

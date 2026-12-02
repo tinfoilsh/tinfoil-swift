@@ -263,19 +263,19 @@ a client hands out names the host that the client contacted, as
 
 ### Gateway model pins (after 0.9.0-rc.6)
 
-A gateway client serves only the models that it has pins for, and
-`models()` lists only those. A request or `ensureVerified(model:)` for any
-other model, including one that a catalog refresh adds later, fails with
-`TinfoilError.configurationError` and contacts no replica; a model that the
-catalog lists without a pin is no longer verified against the catalog's
-repository.
+A gateway client serves the models that it has pins for, and a model
+without a pin only from the `tinfoil-inference` config registry project that
+the catalog names for it; `models()` lists only those. A request or
+`ensureVerified(model:)` for any other model, including one that a catalog
+refresh adds later, fails with `TinfoilError.configurationError` and
+contacts no replica; a model that the catalog lists without a pin is no
+longer verified against the catalog's repository.
 
 | 0.9.0-rc.6 | now |
 |---|---|
 | `GatewayOptions(modelPins: pins, pinnedModelsOnly: true)` | `GatewayOptions(modelPins: pins)`; `pinnedModelsOnly` is gone |
-| `GatewayOptions()` with no pins, serving every model in the catalog | pin each model to serve: `GatewayOptions(modelPins: ["model": ModelPin(repo: "tinfoilsh/repo")])`; `modelPins` is required, and an empty set is refused before any network I/O |
-| `policy` for unpinned models and for pins that set none | `policy` for pins that set none; a pin's own `policy` still replaces it entirely |
-| `ReplicaVerification.pinnedModel` of `""` for an unpinned model | always the pinned model's name |
+| `GatewayOptions()` with no pins, serving every model in the catalog | `GatewayOptions()` serves the models whose catalog entry names a `tinfoil-inference` project; pin any other model to serve it: `GatewayOptions(modelPins: ["model": ModelPin(repo: "tinfoilsh/repo")])` |
+| `ReplicaVerification.pinnedModel` of `""` for an unpinned model | always the model's name |
 
 ## Prompt cache
 
