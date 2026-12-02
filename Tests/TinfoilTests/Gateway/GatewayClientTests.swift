@@ -162,12 +162,18 @@ final class GatewayClientTests: XCTestCase {
 
     // MARK: - Live
 
-    /// One snapshot of the live gateway's catalog. A test pins every model
-    /// in it and gives the client the same snapshot, so that the two can't
-    /// drift apart.
+    /// One snapshot of the live gateway's catalog. A test pins the models
+    /// that it lists without a project and gives the client the same
+    /// snapshot, so that the two can't drift apart.
     private func liveCatalog() async throws -> Catalog {
         let host = try XCTUnwrap(GatewayHTTPClient.defaultURL.host)
         return try await GatewayHTTPClient.fetchCatalog(host: host)
+    }
+
+    /// Pins each model that catalog lists without a project to the
+    /// repository that it names.
+    private func repositoryPins(of catalog: Catalog) -> [String: ModelPin] {
+        catalog.filter { $0.value.project.isEmpty }.mapValues { ModelPin(repo: $0.repo) }
     }
 
     /// Fetches the gateway's catalog and verifies a replica through it, which
@@ -177,7 +183,7 @@ final class GatewayClientTests: XCTestCase {
         let results = Recorder<(String, Result<VerificationReport, TinfoilError>)>()
         let catalog = try await liveCatalog()
         let client = try await GatewayHTTPClient(options: .init(
-            modelPins: catalog.mapValues { ModelPin(repo: $0.repo) },
+            modelPins: repositoryPins(of: catalog),
             userCacheSecret: "test-secret",
             onVerificationAttempt: { results.record(($0, $1)) },
             catalog: { catalog }
@@ -188,10 +194,14 @@ final class GatewayClientTests: XCTestCase {
         let report = try await client.ensureVerified(model: model)
         let verification = try XCTUnwrap(report.verifiedFacts)
 
-        XCTAssertTrue(verification.configRepo.hasPrefix("tinfoilsh/"), verification.configRepo)
+        let entry = try XCTUnwrap(catalog[model])
+        if entry.project.isEmpty {
+            XCTAssertTrue(verification.configRepo.hasPrefix("tinfoilsh/"), verification.configRepo)
+        }
         XCTAssertFalse(verification.hpkePublicKey.isEmpty, "Gateway replicas seal with EHBP.")
         let current = await client.replicas
         XCTAssertEqual(current.count, 1)
+        XCTAssertEqual(current.first?.reference, entry.project.isEmpty ? entry.repo : entry.project)
         XCTAssertEqual(current.first?.lastAttempt.report, report)
         XCTAssertEqual(current.first?.pinnedModel, model)
         guard let (host, reported) = results.values.last, case .success = reported else {
@@ -210,7 +220,7 @@ final class GatewayClientTests: XCTestCase {
         }
         let catalog = try await liveCatalog()
         let gateway = try await GatewayHTTPClient(options: .init(
-            modelPins: catalog.mapValues { ModelPin(repo: $0.repo) },
+            modelPins: repositoryPins(of: catalog),
             userCacheSecret: "test-secret",
             catalog: { catalog }
         ))
