@@ -90,6 +90,27 @@ final class GatewayClientTests: XCTestCase {
         await client.close()
     }
 
+    /// A model without a pin is verified against the project that the
+    /// catalog names for it, and against nothing else.
+    func testAnUnpinnedModelsReplicaIsVerifiedAgainstTheProjectAlone() async throws {
+        let verifier = FakeVerifier()
+        let client = try await GatewayHTTPClient(
+            options: .init(url: URL(string: "https://gw.example/")!, userCacheSecret: "test-secret"),
+            get: { url in
+                if url.path.hasSuffix("/catalog") {
+                    return Data(#"{"m":{"project":"tinfoil-inference/project","hosts":["replica.example"]}}"#.utf8)
+                }
+                return Data(FakeNetwork.document("ok", for: url).utf8)
+            },
+            verifier: { _ in verifier }
+        )
+        try await client.ensureVerified(model: "m")
+        XCTAssertEqual(verifier.pins, [Pin(project: "tinfoil-inference/project")])
+        let replicas = await client.replicas
+        XCTAssertEqual(replicas.map(\.reference), ["tinfoil-inference/project"])
+        await client.close()
+    }
+
     /// A gateway that records every URL that the client fetches: the
     /// catalog, and each replica's attestation document through the relay.
     private func recordingGateway(url: URL?, urls: Recorder<URL>) async throws -> GatewayHTTPClient {
