@@ -265,7 +265,8 @@ a client hands out names the host that the client contacted, as
 
 A gateway client serves the models that it has pins for, and a model
 without a pin only from the `tinfoil-inference` config registry project that
-the catalog names for it; `models()` lists only those. A request or
+the catalog names for it, which must be a bare `tinfoil-inference/<name>`,
+without a tag, revision or digest; `models()` lists only those. A request or
 `ensureVerified(model:)` for any other model, including one that a catalog
 refresh adds later, fails with `TinfoilError.configurationError` and
 contacts no replica; a model that the catalog lists without a pin is no
@@ -274,7 +275,7 @@ longer verified against the catalog's repository.
 | 0.9.0-rc.6 | now |
 |---|---|
 | `GatewayOptions(modelPins: pins, pinnedModelsOnly: true)` | `GatewayOptions(modelPins: pins)`; `pinnedModelsOnly` is gone |
-| `GatewayOptions()` with no pins, serving every model in the catalog | `GatewayOptions()` serves the models whose catalog entry names a `tinfoil-inference` project; pin any other model to serve it: `GatewayOptions(modelPins: ["model": ModelPin(repo: "tinfoilsh/repo")])` |
+| `GatewayOptions()` with no pins, serving every model in the catalog | `GatewayOptions()` serves the models whose catalog entry names a bare `tinfoil-inference/<name>` project, without a tag, revision or digest; pin any other model to serve it: `GatewayOptions(modelPins: ["model": ModelPin(repo: "tinfoilsh/repo")])` |
 | `ReplicaVerification.pinnedModel` of `""` for an unpinned model | always the model's name |
 
 ## Prompt cache
