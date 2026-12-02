@@ -126,7 +126,8 @@ public final class GatewayHTTPClient: Sendable {
     }
 
     /// Reads the catalog of the gateway at host, keeping only the models whose
-    /// replicas run a bare `tinfoilsh/` repository, without a tag or digest.
+    /// replicas run a bare `tinfoilsh/` repository or `tinfoil-inference/`
+    /// project, without a tag or digest.
     public static func fetchCatalog(host: String) async throws -> Catalog {
         try await GatewayCatalog.fetch(host: host)
     }
@@ -165,8 +166,8 @@ public final class GatewayHTTPClient: Sendable {
     /// as `ensureVerified(model:)` then does, and a failure of any other
     /// category keeps it while it is still valid. When no replica passes or
     /// keeps a valid verification, it throws the last failure. A model that
-    /// isn't pinned fails with `TinfoilError.configurationError`, and no
-    /// replica is verified.
+    /// the client doesn't serve fails with `TinfoilError.configurationError`,
+    /// and no replica is verified.
     @discardableResult
     public func reverify(model: String) async throws -> VerificationReport {
         try await router.reverify(model: model)
@@ -230,8 +231,8 @@ public final class GatewayHTTPClient: Sendable {
     }
 }
 
-/// Configures a `GatewayHTTPClient`. Every option but `modelPins` is
-/// optional, and the default value of each one selects its default.
+/// Configures a `GatewayHTTPClient`. Every option is optional, and the
+/// default value of each one selects its default.
 ///
 /// Experimental: the gateway route is new, and this API may change or be
 /// removed in a later release.
@@ -246,14 +247,16 @@ public struct GatewayOptions: Sendable {
     /// gets one. Request paths join under it, so a URL with credentials, a
     /// query or a fragment, even an empty one, is refused.
     public var url: URL?
-    /// Pins models to repositories. The client serves only the models that
-    /// it has pins for, so at least one pin is required, and a request for
+    /// Pins models to repositories. A model without a pin is served only
+    /// from the `tinfoil-inference` config registry project that the catalog
+    /// names for it, which its replicas are verified against; a request for
     /// any other model fails with `TinfoilError.configurationError` without
     /// contacting a replica.
     public var modelPins: [String: ModelPin]
-    /// The verification policy for pins that set none; a pin's own policy
-    /// replaces it entirely. It is checked when the client is created even
-    /// if every pin sets its own. The default policy keeps every default.
+    /// The verification policy for models without a pin and for pins that
+    /// set none; a pin's own policy replaces it entirely. It is checked when
+    /// the client is created even if every pin sets its own. The default
+    /// policy keeps every default.
     public var policy: Policy
     /// The default prompt-cache scope of the client's requests; nil or empty
     /// uses a random secret that is generated once per process and that its
@@ -282,7 +285,7 @@ public struct GatewayOptions: Sendable {
     public var catalog: (@Sendable () -> Catalog)?
 
     public init(
-        modelPins: [String: ModelPin],
+        modelPins: [String: ModelPin] = [:],
         url: URL? = nil,
         policy: Policy = Policy(),
         userCacheSecret: String? = nil,

@@ -100,7 +100,7 @@ final class ClientTests: XCTestCase {
             messages: [
                 .user(.init(content: .string("Say 'Hello' and nothing else.")))
             ],
-            model: "gpt-oss-120b"
+            model: try await liveChatModel()
         )
 
         let response = try await client.chats(query: chatQuery)
@@ -119,7 +119,7 @@ final class ClientTests: XCTestCase {
             messages: [
                 .user(.init(content: .string("Say 'Success' and nothing else.")))
             ],
-            model: "gpt-oss-120b"
+            model: try await liveChatModel()
         )
 
         let response = try await client.chats(query: chatQuery)
@@ -152,7 +152,7 @@ final class ClientTests: XCTestCase {
             messages: [
                 .user(.init(content: .string("Count from 1 to 5, one number per response.")))
             ],
-            model: "gpt-oss-120b"
+            model: try await liveChatModel()
         )
 
         var receivedChunks: [ChatStreamResult] = []
@@ -188,7 +188,7 @@ final class ClientTests: XCTestCase {
             messages: [
                 .user(.init(content: .string("Say 'Streaming works!' and nothing else.")))
             ],
-            model: "gpt-oss-120b"
+            model: try await liveChatModel()
         )
 
         var receivedChunks: [ChatStreamResult] = []
@@ -210,7 +210,7 @@ final class ClientTests: XCTestCase {
             messages: [
                 .user(.init(content: .string("Say 'Test' exactly once.")))
             ],
-            model: "gpt-oss-120b"
+            model: try await liveChatModel()
         )
 
         var hasId = false
@@ -269,7 +269,7 @@ final class ClientTests: XCTestCase {
             messages: [
                 .user(.init(content: .string("Say 'Integration test passed' and nothing else.")))
             ],
-            model: "gpt-oss-120b"
+            model: try await liveChatModel()
         )
 
         let response = try await client.chats(query: chatQuery)

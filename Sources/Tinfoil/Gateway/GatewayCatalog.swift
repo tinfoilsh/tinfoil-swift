@@ -1,32 +1,47 @@
 import Foundation
 
-/// A gateway catalog entry: the repository a model's replicas run and the
-/// replicas' hosts. The gateway is not trusted: each replica is verified
-/// against the repository before a request is sealed to it.
+/// A gateway catalog entry: the repository or config registry project a
+/// model's replicas run and the replicas' hosts. The gateway is not trusted:
+/// each replica is verified against the repository or the project before a
+/// request is sealed to it.
 ///
 /// Experimental: the gateway route is new, and this API may change or be
 /// removed in a later release.
 public struct CatalogEntry: Sendable, Equatable, Codable {
     /// The `owner/name` repository that the model's replicas run, as the
-    /// gateway reports it
+    /// gateway reports it, or empty
     public let repo: String
+    /// The `org/name` config registry project that the model's replicas run,
+    /// as the gateway reports it, or empty
+    public let project: String
     /// The replicas' hosts, each with an optional port
     public let hosts: [String]
 
-    public init(repo: String, hosts: [String]) {
+    public init(repo: String = "", project: String = "", hosts: [String]) {
         self.repo = repo
+        self.project = project
         self.hosts = hosts
     }
 
-    /// Whether the entry can be routed to: a bare repository of Tinfoil's,
-    /// without a tag or digest, and at least one replica
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        repo = try container.decodeIfPresent(String.self, forKey: .repo) ?? ""
+        project = try container.decodeIfPresent(String.self, forKey: .project) ?? ""
+        hosts = try container.decode([String].self, forKey: .hosts)
+    }
+
+    /// Whether the entry can be routed to: a bare repository or project of
+    /// Tinfoil's, without a tag or digest, and at least one replica
     var isTrusted: Bool {
-        guard repo.hasPrefix(GatewayCatalog.trustedRepoOwner), !repo.contains("@"), !hosts.isEmpty,
-              let syntax = GatewayCatalog.referenceSyntax
-        else {
-            return false
-        }
-        return (try? syntax.checkPinVerifiability(GatewayCatalog.pin(repo))) != nil
+        hasTrustedRepo || hasTrustedProject
+    }
+
+    var hasTrustedRepo: Bool {
+        GatewayCatalog.isBare(repo, under: GatewayCatalog.trustedRepoOwner) && !hosts.isEmpty
+    }
+
+    var hasTrustedProject: Bool {
+        GatewayCatalog.isBare(project, under: GatewayCatalog.trustedProjectNamespace) && !hosts.isEmpty
     }
 }
 
@@ -39,6 +54,9 @@ public typealias Catalog = [String: CatalogEntry]
 
 enum GatewayCatalog {
     static let trustedRepoOwner = "tinfoilsh/"
+    /// The config registry namespace of Tinfoil's model enclaves, which the
+    /// client trusts without a pin
+    static let trustedProjectNamespace = "tinfoil-inference/"
     static let path = "/catalog"
     static let fetchTimeout: TimeInterval = 10
     static let maximumBytes = 2 << 20
@@ -52,8 +70,19 @@ enum GatewayCatalog {
 
     /// The pin a replica running reference is verified against
     static func pin(_ reference: String) -> Pin {
+        if reference.hasPrefix(trustedProjectNamespace) {
+            return Pin(project: reference)
+        }
         // Tinfoil owns model names in both namespaces.
-        Pin(repo: reference, project: reference)
+        return Pin(repo: reference, project: reference)
+    }
+
+    /// Whether reference is a name of owner's, without a tag or digest
+    static func isBare(_ reference: String, under owner: String) -> Bool {
+        guard reference.hasPrefix(owner), !reference.contains("@"), let syntax = referenceSyntax else {
+            return false
+        }
+        return (try? syntax.checkPinVerifiability(pin(reference))) != nil
     }
 
     /// The catalog fetch's default GET, bounded in time and size

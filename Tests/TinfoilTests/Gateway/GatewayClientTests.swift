@@ -37,7 +37,6 @@ final class GatewayClientTests: XCTestCase {
         await assertRefusedBeforeIO("must not carry a query or a fragment", url: URL(string: "https://gw.example/v1/?")!)
         await assertRefusedBeforeIO("must not carry a query or a fragment", url: URL(string: "https://gw.example/v1/#x")!)
         await assertRefusedBeforeIO("carry no credentials", url: URL(string: "https://user:pass@gw.example/v1/")!)
-        await assertRefusedBeforeIO("requires at least one model pin", modelPins: [:])
         await assertRefusedBeforeIO("must belong to tinfoilsh/", modelPins: ["m": ModelPin(repo: "someone/model")])
         await assertRefusedBeforeIO(#"model "m""#, modelPins: ["m": ModelPin(repo: "tinfoilsh/")])
         await assertRefusedBeforeIO("freshness maximum age", modelPins: ["m": ModelPin(repo: "tinfoilsh/model", policy: Policy(freshnessMaxAge: -1))])
@@ -58,18 +57,19 @@ final class GatewayClientTests: XCTestCase {
                 [
                     "pinned": CatalogEntry(repo: "tinfoilsh/pinned", hosts: ["p.example"]),
                     "unpinned": CatalogEntry(repo: "tinfoilsh/unpinned", hosts: ["u.example"]),
+                    "project": CatalogEntry(project: "tinfoil-inference/project", hosts: ["c.example"]),
                 ]
             }
         ))
         let isUnpinned = { (error: Error) -> Bool in
             if case TinfoilError.configurationError(let failure) = error {
-                return failure.message == #"model "unpinned" is not pinned"#
+                return failure.message == #"model "unpinned" is not pinned and has no valid bare tinfoil-inference/ project with replicas in the gateway catalog"#
             }
             return false
         }
         do {
             _ = try await client.ensureVerified(model: "unpinned")
-            XCTFail("a model that the catalog lists but that has no pin should be refused")
+            XCTFail("a model that the catalog lists with a repository alone and that has no pin should be refused")
         } catch {
             XCTAssertTrue(isUnpinned(error), "\(error)")
         }
@@ -84,9 +84,30 @@ final class GatewayClientTests: XCTestCase {
             XCTAssertTrue(isUnpinned(error), "\(error)")
         }
         let models = try await client.models()
-        XCTAssertEqual(models, ["pinned"])
+        XCTAssertEqual(models, ["pinned", "project"])
         let attempts = await client.replicas
         XCTAssertTrue(attempts.isEmpty, "No replica is contacted for an unpinned model.")
+        await client.close()
+    }
+
+    /// A model without a pin is verified against the project that the
+    /// catalog names for it, and against nothing else.
+    func testAnUnpinnedModelsReplicaIsVerifiedAgainstTheProjectAlone() async throws {
+        let verifier = FakeVerifier()
+        let client = try await GatewayHTTPClient(
+            options: .init(url: URL(string: "https://gw.example/")!, userCacheSecret: "test-secret"),
+            get: { url in
+                if url.path.hasSuffix("/catalog") {
+                    return Data(#"{"m":{"project":"tinfoil-inference/project","hosts":["replica.example"]}}"#.utf8)
+                }
+                return Data(FakeNetwork.document("ok", for: url).utf8)
+            },
+            verifier: { _ in verifier }
+        )
+        try await client.ensureVerified(model: "m")
+        XCTAssertEqual(verifier.pins, [Pin(project: "tinfoil-inference/project")])
+        let replicas = await client.replicas
+        XCTAssertEqual(replicas.map(\.reference), ["tinfoil-inference/project"])
         await client.close()
     }
 
@@ -148,7 +169,7 @@ final class GatewayClientTests: XCTestCase {
     }
 
     func testTheDefaultsNameTinfoilsGateway() async throws {
-        let client = try await GatewayHTTPClient(options: .init(modelPins: Self.pins, userCacheSecret: "pinned", catalog: { [:] }))
+        let client = try await GatewayHTTPClient(options: .init(userCacheSecret: "pinned", catalog: { [:] }))
         XCTAssertEqual(client.baseURL.absoluteString, "https://inference-gateway.tinfoil.sh/")
         let models = try await client.models()
         XCTAssertEqual(models, [])
@@ -162,12 +183,18 @@ final class GatewayClientTests: XCTestCase {
 
     // MARK: - Live
 
-    /// One snapshot of the live gateway's catalog. A test pins every model
-    /// in it and gives the client the same snapshot, so that the two can't
-    /// drift apart.
+    /// One snapshot of the live gateway's catalog. A test pins the models
+    /// that it lists without a usable project and gives the client the same
+    /// snapshot, so that the two can't drift apart.
     private func liveCatalog() async throws -> Catalog {
         let host = try XCTUnwrap(GatewayHTTPClient.defaultURL.host)
         return try await GatewayHTTPClient.fetchCatalog(host: host)
+    }
+
+    /// Pins each model that catalog lists without a usable project to the
+    /// repository that it names.
+    private func repositoryPins(of catalog: Catalog) -> [String: ModelPin] {
+        catalog.filter { !$0.value.hasTrustedProject }.mapValues { ModelPin(repo: $0.repo) }
     }
 
     /// Fetches the gateway's catalog and verifies a replica through it, which
@@ -177,21 +204,27 @@ final class GatewayClientTests: XCTestCase {
         let results = Recorder<(String, Result<VerificationReport, TinfoilError>)>()
         let catalog = try await liveCatalog()
         let client = try await GatewayHTTPClient(options: .init(
-            modelPins: catalog.mapValues { ModelPin(repo: $0.repo) },
+            modelPins: repositoryPins(of: catalog),
             userCacheSecret: "test-secret",
             onVerificationAttempt: { results.record(($0, $1)) },
             catalog: { catalog }
         ))
         let models = try await client.models()
-        let model = try XCTUnwrap(models.first, "the gateway's catalog lists no routable model")
+        guard let model = models.first else {
+            throw XCTSkip("the gateway's catalog lists no model that the client serves")
+        }
 
         let report = try await client.ensureVerified(model: model)
         let verification = try XCTUnwrap(report.verifiedFacts)
 
-        XCTAssertTrue(verification.configRepo.hasPrefix("tinfoilsh/"), verification.configRepo)
+        let entry = try XCTUnwrap(catalog[model])
+        if !entry.hasTrustedProject {
+            XCTAssertTrue(verification.configRepo.hasPrefix("tinfoilsh/"), verification.configRepo)
+        }
         XCTAssertFalse(verification.hpkePublicKey.isEmpty, "Gateway replicas seal with EHBP.")
         let current = await client.replicas
         XCTAssertEqual(current.count, 1)
+        XCTAssertEqual(current.first?.reference, entry.hasTrustedProject ? entry.project : entry.repo)
         XCTAssertEqual(current.first?.lastAttempt.report, report)
         XCTAssertEqual(current.first?.pinnedModel, model)
         guard let (host, reported) = results.values.last, case .success = reported else {
@@ -210,13 +243,16 @@ final class GatewayClientTests: XCTestCase {
         }
         let catalog = try await liveCatalog()
         let gateway = try await GatewayHTTPClient(options: .init(
-            modelPins: catalog.mapValues { ModelPin(repo: $0.repo) },
+            modelPins: repositoryPins(of: catalog),
             userCacheSecret: "test-secret",
             catalog: { catalog }
         ))
         let client = try OpenAIClient(httpClient: gateway, apiKey: apiKey)
         let models = try await gateway.models()
-        let model = try XCTUnwrap(models.first { $0.contains("llama") || $0.contains("gpt-oss") } ?? models.first)
+        let chatModels = try await liveChatModels()
+        guard let model = models.first(where: { chatModels.contains($0) }) else {
+            throw XCTSkip("the gateway's catalog lists no chat model that the client serves")
+        }
         let result = try await client.chats(query: ChatQuery(
             messages: [.user(.init(content: .string("Reply with the single word: ready")))],
             model: model
