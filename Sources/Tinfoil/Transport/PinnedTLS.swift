@@ -158,9 +158,10 @@ enum PinnedTLS {
         return copy
     }
 
-    /// error, or, when it is a failed TLS handshake, as when the server
-    /// accepts no TLS 1.3, a `TinfoilError.networkError` that carries it as
-    /// its `urlError`. A refusal by the pin is reported before this applies.
+    /// Returns error unchanged, unless it is a failed TLS handshake, as when
+    /// the server accepts no TLS 1.3: that becomes a
+    /// `TinfoilError.networkError` that carries it as its `urlError`. A
+    /// refusal by the pin is reported before this applies.
     static func classified(_ error: Error, host: String) -> Error {
         guard let urlError = error as? URLError, urlError.code == .secureConnectionFailed else {
             return error
