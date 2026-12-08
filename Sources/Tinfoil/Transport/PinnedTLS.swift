@@ -85,6 +85,12 @@ enum CertificateFingerprint {
 /// certificate's key fingerprint against the attestation's.
 /// Each send has a session of its own, so no connection outlives the key it
 /// was checked against.
+///
+/// Pinned connections accept only TLS 1.3. URLSession has no setting for the
+/// key exchange groups, so the groups are the ones that the system offers:
+/// from iOS, iPadOS, macOS, tvOS, watchOS and visionOS 26, the hybrid
+/// post-quantum X25519MLKEM768 first, then classical groups that a server
+/// without it can still choose. Earlier versions offer only classical groups.
 enum PinnedTLS {
     typealias Send = @Sendable (_ request: URLRequest, _ fingerprint: String) async throws -> (Data, HTTPURLResponse)
 
@@ -108,14 +114,18 @@ enum PinnedTLS {
         var description: String { "\(host) \(reason)" }
     }
 
-    /// - Parameter configuration: Tests substitute protocol classes.
+    /// - Parameters:
+    ///   - configuration: Tests substitute protocol classes. Its TLS versions
+    ///     are overridden, as `restricted(_:)` describes.
+    ///   - anchors: Tests trust their own certificates with these.
     static func send(
         _ request: URLRequest,
         expecting fingerprint: String,
-        configuration: URLSessionConfiguration = .ephemeral
+        configuration: URLSessionConfiguration = .ephemeral,
+        anchors: [SecCertificate]? = nil
     ) async throws -> (Data, HTTPURLResponse) {
-        let pin = PinningDelegate(fingerprint: fingerprint, origin: try origin(of: request))
-        let session = URLSession(configuration: configuration, delegate: pin, delegateQueue: nil)
+        let pin = PinningDelegate(fingerprint: fingerprint, origin: try origin(of: request), anchors: anchors)
+        let session = URLSession(configuration: restricted(configuration), delegate: pin, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
         do {
@@ -134,8 +144,32 @@ enum PinnedTLS {
             if Task.isCancelled {
                 throw CancellationError()
             }
-            throw error
+            throw classified(error, host: request.url?.host ?? "the enclave")
         }
+    }
+
+    /// A copy of configuration that offers and accepts only TLS 1.3, whatever
+    /// TLS versions configuration sets. The copy leaves configuration as it is.
+    static func restricted(_ configuration: URLSessionConfiguration) -> URLSessionConfiguration {
+        // URLSessionConfiguration's copy returns another configuration.
+        let copy = configuration.copy() as! URLSessionConfiguration
+        copy.tlsMinimumSupportedProtocolVersion = .TLSv13
+        copy.tlsMaximumSupportedProtocolVersion = .TLSv13
+        return copy
+    }
+
+    /// Returns error unchanged, unless it is a failed TLS handshake, as when
+    /// the server accepts no TLS 1.3: that becomes a
+    /// `TinfoilError.networkError` that carries it as its `urlError`. A
+    /// refusal by the pin is reported before this applies.
+    static func classified(_ error: Error, host: String) -> Error {
+        guard let urlError = error as? URLError, urlError.code == .secureConnectionFailed else {
+            return error
+        }
+        return TinfoilError.network(
+            "the TLS handshake with \(host) failed, and pinned connections accept only TLS 1.3: \(urlError.localizedDescription)",
+            urlError: urlError
+        )
     }
 
     /// The origin that a pinned request and its redirects must stay on. The
@@ -163,10 +197,12 @@ extension PinnedTLS {
     static func stream(
         _ request: URLRequest,
         expecting fingerprint: String,
-        configuration: URLSessionConfiguration = .ephemeral
+        configuration: URLSessionConfiguration = .ephemeral,
+        anchors: [SecCertificate]? = nil
     ) async throws -> (AsyncThrowingStream<Data, Error>, HTTPURLResponse) {
-        let receiver = StreamingPinDelegate(pin: PinningDelegate(fingerprint: fingerprint, origin: try origin(of: request)))
-        let session = URLSession(configuration: configuration, delegate: receiver, delegateQueue: nil)
+        let pin = PinningDelegate(fingerprint: fingerprint, origin: try origin(of: request), anchors: anchors)
+        let receiver = StreamingPinDelegate(pin: pin, host: request.url?.host ?? "the enclave")
+        let session = URLSession(configuration: restricted(configuration), delegate: receiver, delegateQueue: nil)
         let task: URLSessionDataTask = session.dataTask(with: request)
         // The session holds its delegate until it is invalidated, which
         // happens once the task completes.
@@ -188,12 +224,14 @@ private final class StreamingPinDelegate: NSObject, URLSessionDataDelegate, @unc
     typealias Headers = CheckedContinuation<(AsyncThrowingStream<Data, Error>, HTTPURLResponse), Error>
 
     private let pin: PinningDelegate
+    private let host: String
     private let lock = NSLock()
     private var headers: Headers?
     private var body: AsyncThrowingStream<Data, Error>.Continuation?
 
-    init(pin: PinningDelegate) {
+    init(pin: PinningDelegate, host: String) {
         self.pin = pin
+        self.host = host
     }
 
     func start(_ task: URLSessionDataTask, headers: Headers) {
@@ -272,7 +310,7 @@ private final class StreamingPinDelegate: NSObject, URLSessionDataDelegate, @unc
         // A refused connection or redirect is reported as the pin's failure
         // rather than as the cancellation that it caused, and a cancellation
         // as CancellationError, as send reports it.
-        var failure = pin.failure ?? error
+        var failure = pin.failure ?? error.map { PinnedTLS.classified($0, host: host) }
         if pin.failure == nil, (error as? URLError)?.code == .cancelled {
             failure = CancellationError()
         }
@@ -294,10 +332,13 @@ final class PinningDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendab
     private var _failure: Error?
     /// Connections that passed the pin, after which a request may have been sent
     private var pinnedConnections = 0
+    /// The only certificates that validation trusts, when set; tests set them
+    private let anchors: [SecCertificate]?
 
-    init(fingerprint: String, origin: String) {
+    init(fingerprint: String, origin: String, anchors: [SecCertificate]? = nil) {
         self.fingerprint = fingerprint
         self.origin = origin
+        self.anchors = anchors
     }
 
     /// Why the session refused a connection or redirect, if it did
@@ -342,6 +383,10 @@ final class PinningDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendab
         guard let trust else {
             fail(Self.tlsError(.secureConnectionFailed, "\(host) offered no certificate to check"))
             return false
+        }
+        if let anchors {
+            SecTrustSetAnchorCertificates(trust, anchors as CFArray)
+            SecTrustSetAnchorCertificatesOnly(trust, true)
         }
         var evaluation: CFError?
         guard SecTrustEvaluateWithError(trust, &evaluation) else {

@@ -72,6 +72,7 @@ let client = try OpenAIClient(httpClient: proxied, apiKey: key)
 connection to the attested key by default, which protects headers and
 requests without a body too. Pass `transport: .ehbp()` where you need bodies
 sealed, as a proxy requires. `OpenAIClient(apiKey:)` uses pinned TLS.
+Pinned connections accept only TLS 1.3; see the README's "Transport".
 
 ### `SecureClient`
 
@@ -120,7 +121,8 @@ leads its message with the layer, as in `quote: <detail>`. `message` is the
 text alone, and `category` names the case.
 
 Sending a request can also throw other errors: `URLError` for a transport
-failure over pinned TLS, `EHBPError` from the EHBP layer (for example a key
+failure over pinned TLS other than a failed TLS handshake, which is a
+`.networkError` whose `urlError` is the `URLError`, `EHBPError` from the EHBP layer (for example a key
 that the enclave still rejects after a refresh), `CancellationError` when the
 task is cancelled, and the OpenAI SDK's own errors for an API failure.
 
@@ -157,6 +159,7 @@ EHBP response and its session recovery token.
 | `TINFOIL_API_KEY` read when no key is given | not read: pass `apiKey` or `apiKeyProvider` |
 | `localizedDescription` of a `TinfoilError` | now led by the category, as in "configuration error: …"; `message` is the text alone |
 | a base URL with `?` or `#` | refused |
+| pinned TLS over TLS 1.2 | refused: a server without TLS 1.3 fails the handshake with `.networkError`, whose `urlError` is URLSession's `URLError` |
 | `repo: "org/repo"` on `EnclaveHTTPClient` or `EnclaveOpenAIClient` | `trust: .repo("org/repo")` for a GitHub repository, or `trust: .project("org/project")` for a config registry project; see below |
 
 The clients can now be closed with `close()`, after which their requests and
