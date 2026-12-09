@@ -31,22 +31,17 @@ extension EHBPVerifiedEndpoint {
         let facts = try verification.passedFacts()
         self.init(
             enclaveURL: enclaveURL,
-            publicKey: try Self.publicKey(hex: facts.hpkePublicKey),
+            publicKey: try facts.ehbpPublicKey(),
             expiresAt: facts.freshnessExpiresAt,
             verification: verification
         )
     }
 
-    /// The X25519 key EHBP encrypts request bodies to, from its hex form. An
-    /// attestation that endorses none can't be used with EHBP.
-    static func publicKey(hex: String?) throws -> Data {
-        guard let hex, !hex.isEmpty else {
-            throw TinfoilError.attestation("Server does not support EHBP (no HPKE public key)")
-        }
-        guard let key = Data(hexString: hex), key.count == TinfoilConstants.hpkePublicKeyByteCount else {
-            throw TinfoilError.attestation("Invalid HPKE public key format (expected 32 bytes)")
-        }
-        return key
+    /// Whether the key is an MLKEM768-X25519 key. EHBP picks the KEM from
+    /// the key's size, which is the KEM that the attested format names,
+    /// since the facts' key is checked for its format's size.
+    var isMLKEM768X25519: Bool {
+        HPKEKeyFormat.kem(ofKeySize: publicKey.count) == HPKEKeyFormat.mlkem768X25519KEM
     }
 }
 
@@ -74,6 +69,8 @@ internal actor EHBPVerifiedState {
     private let endorses: Endorses?
     private let discardEndpoint: Discard?
     private let now: @Sendable () -> Date
+    /// Whether this platform can seal to an MLKEM768-X25519 key
+    nonisolated let sealsMLKEM768X25519: Bool
     private var nextRefreshID: UInt64 = 0
     private var refreshOperation: RefreshOperation?
     private var closed = false
@@ -84,13 +81,17 @@ internal actor EHBPVerifiedState {
     ///   it expires.
     /// - Parameter discard: Discards the verification of an endpoint whose
     ///   key the enclave rejected. Nil discards nothing.
+    /// - Parameter sealsMLKEM768X25519: Whether this platform can seal to an
+    ///   MLKEM768-X25519 key; a request to one fails when it can't.
     init(
         endpoint: EHBPVerifiedEndpoint,
         discard: Discard? = nil,
         refresh: Refresh? = nil,
         endorses: Endorses? = nil,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        sealsMLKEM768X25519: Bool = HPKEKeyFormat.platformSupportsMLKEM768X25519
     ) {
+        self.sealsMLKEM768X25519 = sealsMLKEM768X25519
         self.endpoint = endpoint
         self.discardEndpoint = discard
         self.refreshEndpoint = refresh

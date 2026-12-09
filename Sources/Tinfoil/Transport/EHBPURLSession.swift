@@ -38,6 +38,14 @@ private func prepareEHBPRequest(
 
     let snapshot = try await verifiedState.current()
     try Task.checkCancellation()
+    // A verified hybrid key that this OS can't seal to is the platform's
+    // limit, not the enclave's: the request fails before anything is sent,
+    // and the enclave isn't verified again.
+    if snapshot.endpoint.isMLKEM768X25519, !verifiedState.sealsMLKEM768X25519 {
+        throw TinfoilError.configuration(
+            "the enclave's HPKE key is MLKEM768-X25519, which EHBP can seal to only from macOS and iOS 26; use the TLS transport on this OS"
+        )
+    }
     let client = try EHBPClient(
         baseURL: baseURL,
         publicKey: snapshot.endpoint.publicKey,
@@ -165,7 +173,7 @@ func refusedRedirect(_ response: HTTPURLResponse, origin baseURL: String) -> Tin
 }
 
 /// Pins a static endpoint/key pair as the initial verified state. Building a
-/// throwaway client runs the same URL and X25519 key checks that requests rely
+/// throwaway client runs the same URL and key checks that requests rely
 /// on later, so a misconfiguration fails at construction rather than on first use.
 private func makePinnedVerifiedState(
     baseURL: String,
@@ -273,7 +281,7 @@ final class EHBPURLSessionFactory: URLSessionFactory, @unchecked Sendable {
     /// - Parameters:
     ///   - baseURL: Base URL where requests are sent (e.g., proxy server or enclave directly)
     ///   - enclaveURL: URL of the verified enclave (added as header when different from baseURL)
-    ///   - publicKey: Server's X25519 public key (32 bytes)
+    ///   - publicKey: Server's HPKE public key: 32-byte X25519 or 1216-byte MLKEM768-X25519
     ///   - userCacheSecret: Prompt-cache scoping secret injected into eligible
     ///     request bodies before encryption. Empty values use the default.
     ///   - session: Underlying network session, including any proxy or
@@ -374,7 +382,7 @@ final class EHBPURLSession: URLSessionProtocol, @unchecked Sendable {
     /// - Parameters:
     ///   - baseURL: Base URL where requests are sent (e.g., proxy server or enclave directly)
     ///   - enclaveURL: URL of the verified enclave (added as header when different from baseURL)
-    ///   - publicKey: Server's X25519 public key (32 bytes)
+    ///   - publicKey: Server's HPKE public key: 32-byte X25519 or 1216-byte MLKEM768-X25519
     ///   - userCacheSecret: Prompt-cache scoping secret injected into eligible
     ///     request bodies before encryption. Empty values use the default.
     ///   - session: Underlying URLSession to use. By default, one that follows

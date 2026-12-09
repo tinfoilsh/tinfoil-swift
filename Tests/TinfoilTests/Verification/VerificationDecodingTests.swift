@@ -228,6 +228,33 @@ final class VerificationDecodingTests: XCTestCase {
         XCTAssertEqual(verification.cryptoMaterial.map(\.data), ["00", "11", "22"], "Every item is kept, in order.")
     }
 
+    func testLiftsTheHPKEKeyInEitherFormatWithItsFormat() throws {
+        let hybrid = String(repeating: "00", count: 1184) + String(repeating: "42", count: 32)
+        let verification = try facts(payload([
+            "crypto_material": [
+                ["id": "hpke", "format": "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1", "data": hybrid],
+                ["id": "extra", "format": "https://example.com/key/other/v1", "data": "abcd"],
+            ],
+        ]))
+        XCTAssertEqual(verification.hpkePublicKey, hybrid)
+        XCTAssertEqual(verification.hpkePublicKeyFormat, VerifiedFacts.CryptoMaterial.mlkem768X25519HPKEFormat)
+        XCTAssertEqual(verification.cryptoMaterial.last, .init(id: "extra", format: "https://example.com/key/other/v1", data: "abcd"),
+                       "An extra item in an unknown format is preserved.")
+        XCTAssertNoThrow(try verification.checkHPKEItem(), "An item with another id is ignored, whatever its format.")
+
+        let x25519 = try facts(payload([
+            "crypto_material": [["id": "hpke", "format": "https://tinfoil.sh/key/x25519-hpke/v1", "data": String(repeating: "42", count: 32)]],
+        ]))
+        XCTAssertEqual(x25519.hpkePublicKeyFormat, VerifiedFacts.CryptoMaterial.x25519HPKEFormat)
+
+        let unknown = try facts(payload([
+            "crypto_material": [["id": "hpke", "format": "https://tinfoil.sh/key/unknown-hpke/v1", "data": "42"]],
+        ]))
+        XCTAssertEqual(unknown.hpkePublicKey, "")
+        XCTAssertEqual(unknown.hpkePublicKeyFormat, "")
+        XCTAssertThrowsError(try unknown.checkHPKEItem())
+    }
+
     func testRejectsAMeasurementOfAnUnknownPlatform() throws {
         assertAttestationError(
             try decode(payload(["enclave_measurement": ["platform": "cca", "rim": "aa"]])),

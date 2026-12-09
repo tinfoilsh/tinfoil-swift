@@ -173,7 +173,7 @@ struct Attestor: Sendable {
         // A document without the key that the transport binds to can't
         // carry requests, so the candidate is rejected.
         if requiresHPKEKey {
-            _ = try EHBPVerifiedEndpoint.publicKey(hex: verified.passedFacts().hpkePublicKey)
+            _ = try verified.passedFacts().ehbpPublicKey()
         }
         return verified
     }
@@ -206,6 +206,9 @@ struct Attestor: Sendable {
     /// The check sees only the verified facts, never a report.
     private func accepted(_ report: VerificationReport, host: String) throws -> VerificationReport {
         let facts = try report.passedFacts()
+        // An hpke item that no platform could seal to fails under either
+        // transport, before the caller's check sees it.
+        try facts.checkHPKEItem()
         guard let verificationCheck else {
             return report
         }

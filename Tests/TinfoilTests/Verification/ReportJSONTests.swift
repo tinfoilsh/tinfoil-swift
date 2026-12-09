@@ -188,9 +188,10 @@ final class ReportJSONTests: XCTestCase {
             ),
             tlsPublicKeyFingerprint: String(repeating: "ab", count: 32),
             hpkePublicKey: String(repeating: "11", count: 32),
+            hpkePublicKeyFormat: VerifiedFacts.CryptoMaterial.x25519HPKEFormat,
             cryptoMaterial: [
                 .init(id: "tls", format: VerifiedFacts.CryptoMaterial.tlsFormat, data: String(repeating: "ab", count: 32)),
-                .init(id: "hpke", format: VerifiedFacts.CryptoMaterial.hpkeFormat, data: String(repeating: "11", count: 32)),
+                .init(id: "hpke", format: VerifiedFacts.CryptoMaterial.x25519HPKEFormat, data: String(repeating: "11", count: 32)),
             ],
             freshnessExpiresAt: Date(timeIntervalSince1970: 1_791_028_800)
         )

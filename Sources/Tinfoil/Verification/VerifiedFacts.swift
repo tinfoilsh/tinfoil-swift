@@ -161,8 +161,8 @@ public struct VerifiedFacts: Sendable, Equatable {
         public let id: String
         /// A URI naming what the item is and how `data` encodes it, such as
         /// `https://tinfoil.sh/key/spki-fp-sha256/v1` for a TLS key
-        /// fingerprint or `https://tinfoil.sh/key/x25519-hpke/v1` for an HPKE
-        /// key; both are lowercase hex
+        /// fingerprint, or `x25519HPKEFormat` or `mlkem768X25519HPKEFormat`
+        /// for an HPKE key; all three are lowercase hex
         public let format: String
         /// The item, encoded as `format` says
         public let data: String
@@ -170,8 +170,16 @@ public struct VerifiedFacts: Sendable, Equatable {
         /// The format of the TLS key's fingerprint, which the item with id
         /// "tls" has
         static let tlsFormat = "https://tinfoil.sh/key/spki-fp-sha256/v1"
-        /// The format of the HPKE key, which the item with id "hpke" has
-        static let hpkeFormat = "https://tinfoil.sh/key/x25519-hpke/v1"
+        /// An HPKE format of the item with id "hpke": a 32-byte X25519 key,
+        /// which EHBP seals to with DHKEM(X25519, HKDF-SHA256), `kem_id`
+        /// 0x0020
+        public static let x25519HPKEFormat = "https://tinfoil.sh/key/x25519-hpke/v1"
+        /// An HPKE format of the item with id "hpke": a 1216-byte
+        /// MLKEM768-X25519 (X-Wing) key, the 1184-byte ML-KEM-768
+        /// encapsulation key followed by the 32-byte X25519 key, which EHBP
+        /// seals to with MLKEM768-X25519, `kem_id` 0x647a. Sealing to it
+        /// needs macOS or iOS 26.
+        public static let mlkem768X25519HPKEFormat = "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1"
     }
 
     /// Repository that the code provenance was authenticated against, without
@@ -199,12 +207,16 @@ public struct VerifiedFacts: Sendable, Equatable {
     /// `https://tinfoil.sh/key/spki-fp-sha256/v1` format, or empty if the
     /// document endorses none. The JSON form has it only in `crypto_material`.
     public let tlsPublicKeyFingerprint: String
-    /// X25519 key that request bodies are encrypted to, lowercase hex: the
-    /// `cryptoMaterial` item with id "hpke" in the
-    /// `https://tinfoil.sh/key/x25519-hpke/v1` format. Empty for an enclave
-    /// that endorses only a TLS key. The JSON form has it only in
-    /// `crypto_material`.
+    /// HPKE key that EHBP seals request bodies to, lowercase hex: the data of
+    /// the `cryptoMaterial` item with id "hpke", in the format that
+    /// `hpkePublicKeyFormat` names. Empty for an enclave that endorses only a
+    /// TLS key. The JSON form has it only in `crypto_material`.
     public let hpkePublicKey: String
+    /// The format of `hpkePublicKey`, which names the KEM that EHBP seals
+    /// to: `CryptoMaterial.x25519HPKEFormat` or
+    /// `CryptoMaterial.mlkem768X25519HPKEFormat`. Empty when
+    /// `hpkePublicKey` is.
+    public let hpkePublicKeyFormat: String
     /// Every endorsed key, including the two that are lifted out above, in
     /// the document's order
     public let cryptoMaterial: [CryptoMaterial]

@@ -167,6 +167,23 @@ verifications fail with a configuration error. `OpenAIClient` takes a
 `timeoutInterval`, 60 seconds by default, for how long a request may wait for
 the next bytes of its response.
 
+### HPKE key formats (after 0.9.0-rc.8)
+
+An enclave's `hpke` key may now be an MLKEM768-X25519 (X-Wing) key as well as
+an X25519 key. `VerifiedFacts.hpkePublicKey` holds either, and the new
+`hpkePublicKeyFormat` names its format, which names the KEM that EHBP seals
+to: `VerifiedFacts.CryptoMaterial.x25519HPKEFormat` or
+`mlkem768X25519HPKEFormat`. Code that decoded `hpkePublicKey` as a 32-byte
+X25519 key should check the format first. An `hpke` item in any other format
+now fails verification with `.attestationError` under either transport.
+
+EHBP can seal to a hybrid key only from iOS, iPadOS, macOS, tvOS, watchOS and
+visionOS 26, where CryptoKit implements MLKEM768-X25519. On iOS 17 to 18 and
+macOS 14 to 15, an enclave with a hybrid key still verifies and the `.tls`
+transport works, but an EHBP request to it, including every gateway request,
+fails with `.configurationError` before anything is sent, and the enclave
+isn't verified again.
+
 ### Client configuration (after 0.9.0-rc.6)
 
 The clients take a trust argument, on the enclave client only, and their
