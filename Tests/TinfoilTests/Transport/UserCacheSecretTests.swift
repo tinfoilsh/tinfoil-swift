@@ -124,7 +124,7 @@ final class UserCacheSecretTests: XCTestCase {
         let process = UserCacheSecret.ProcessSecret(random: failingOnce(status: errSecAllocate))
         let gets = Calls()
         let options = GatewayOptions(
-            modelPins: ["pinned": ModelPin(repo: "tinfoilsh/pinned")],
+            modelPins: ["pinned": ModelPin(project: "tinfoil-inference/pinned")],
             url: URL(string: "https://gateway.example/")!
         )
         let get: @Sendable (URL) async throws -> Data = { _ in

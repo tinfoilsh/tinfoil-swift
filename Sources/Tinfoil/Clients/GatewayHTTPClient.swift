@@ -67,7 +67,9 @@ public final class GatewayHTTPClient: Sendable {
             Attestor(verifier: try verifier(policy), verificationCheck: verificationCheck, fetchAttestation: relay)
         }
         let policy = try GatewayPolicy(
-            pins: options.modelPins.mapValues { pin in (repo: pin.repo, attestor: try pin.policy.map { try attestor($0) }) },
+            pins: Dictionary(uniqueKeysWithValues: options.modelPins.map { model, pin in
+                (model, (reference: try pin.reference(model: model), attestor: try pin.policy.map { try attestor($0) }))
+            }),
             attestor: attestor(options.policy)
         )
         let source: @Sendable () async throws -> Catalog
@@ -247,9 +249,10 @@ public struct GatewayOptions: Sendable {
     /// gets one. Request paths join under it, so a URL with credentials, a
     /// query or a fragment, even an empty one, is refused.
     public var url: URL?
-    /// Pins models to repositories, which a pinned model's replicas are
-    /// verified against alone, never against a config registry project of
-    /// the same name. A model without a pin is served only
+    /// Pins models to `tinfoil-inference/` config registry projects, or,
+    /// deprecated, to `tinfoilsh/` repositories, which a pinned model's
+    /// replicas are verified against alone, never against the other
+    /// namespace under the same name. A model without a pin is served only
     /// from the `tinfoil-inference` config registry project that the catalog
     /// names for it, which its replicas are verified against; a request for
     /// any other model fails with `TinfoilError.configurationError` without

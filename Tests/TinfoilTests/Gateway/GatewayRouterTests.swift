@@ -107,13 +107,13 @@ final class GatewayRouterTests: XCTestCase {
         var sealedTo: [String] { lock.withLock { _sealedTo } }
 
         /// Pins for the two models that the default catalog lists
-        static let pins: [String: (repo: String, attestor: Attestor?)] = [
+        static let pins: [String: (reference: String, attestor: Attestor?)] = [
             "m": ("tinfoilsh/model-repo", nil),
             "other": ("tinfoilsh/other-repo", nil),
         ]
 
         func router(
-            pins: [String: (repo: String, attestor: Attestor?)] = Harness.pins,
+            pins: [String: (reference: String, attestor: Attestor?)] = Harness.pins,
             attestor: Attestor = Attestor(verifier: FakeVerifier())
         ) throws -> GatewayRouter {
             try GatewayRouter(
@@ -393,6 +393,74 @@ final class GatewayRouterTests: XCTestCase {
         XCTAssertTrue(harness.replicas.isEmpty)
     }
 
+    func testAProjectPinIsServedFromItsCatalogProject() async throws {
+        let harness = Harness()
+        harness.catalog["p"] = CatalogEntry(repo: "tinfoilsh/p", project: "tinfoil-inference/p", hosts: ["p.example"])
+        harness.catalog["r"] = CatalogEntry(repo: "tinfoilsh/r", hosts: ["r.example"])
+        let router = try harness.router(pins: ["p": ("tinfoil-inference/p@v3", nil), "r": ("tinfoil-inference/r", nil)])
+        let models = try await router.models()
+        XCTAssertEqual(models, ["p"], "A project pin whose entry names only a repository is not served.")
+        _ = try await router.open(chat("p"))
+        XCTAssertEqual(harness.replicas.map(\.replica), [GatewayRouter.Replica(host: "p.example", reference: "tinfoil-inference/p@v3", pinnedModel: "p")])
+        await assertError({
+            if case .configurationError = $0 {
+                return $0.message == #"model "r" has no valid bare tinfoil-inference/ project with replicas in the gateway catalog"#
+            }
+            return false
+        }) { try await router.open(self.chat("r")) }
+        XCTAssertEqual(harness.replicas.count, 1, "No replica is contacted for r.")
+    }
+
+    /// A catalog project other than the pinned one is refused before any
+    /// replica is used, even one that is already verified.
+    func testAGatewayOfferingAnotherProjectForAPinIsRefusedEvenWithACachedReplica() async throws {
+        let harness = Harness()
+        harness.catalog["p"] = CatalogEntry(project: "tinfoil-inference/expected", hosts: ["p.example"])
+        let router = try harness.router(pins: ["p": ("tinfoil-inference/expected@v1", nil)])
+        _ = try await router.open(chat("p"))
+        XCTAssertEqual(harness.replicas.count, 1)
+        XCTAssertEqual(harness.sealedTo, ["p.example"])
+
+        harness.catalog["p"] = CatalogEntry(project: "tinfoil-inference/other", hosts: ["p.example"])
+        let offeredAnother = { (error: TinfoilError) -> Bool in
+            if case .attestationError = error {
+                return error.message == #"model "p": expected project "tinfoil-inference/expected", gateway offered "tinfoil-inference/other""#
+            }
+            return false
+        }
+        await assertError(offeredAnother) { try await router.open(self.chat("p")) }
+        await assertError(offeredAnother) { try await router.ensureVerified(model: "p") }
+        XCTAssertEqual(harness.replicas.count, 1, "No replica is made.")
+        XCTAssertEqual(harness.sealedTo, ["p.example"], "Nothing more is sent, not even to the cached replica.")
+    }
+
+    /// A project pin and a model served without a pin from the same project
+    /// on the same host are verified independently, each under its own
+    /// policy.
+    func testAProjectPinAndTheUnpinnedPathAreVerifiedIndependently() async throws {
+        let harness = Harness()
+        harness.catalog = [
+            "pinned": CatalogEntry(project: "tinfoil-inference/x", hosts: ["x.example"]),
+            "unpinned": CatalogEntry(project: "tinfoil-inference/x", hosts: ["x.example"]),
+        ]
+        // Each policy refuses a different repository, which tells them apart.
+        let pinAttestor = Attestor(verifier: FakeVerifier(refusedRepo: "tinfoilsh/pin-policy"))
+        let gatewayAttestor = Attestor(verifier: FakeVerifier(refusedRepo: "tinfoilsh/gateway-policy"))
+        let policy = try GatewayPolicy(pins: ["pinned": ("tinfoil-inference/x", pinAttestor)], attestor: gatewayAttestor)
+        let router = try harness.router(pins: ["pinned": ("tinfoil-inference/x", pinAttestor)], attestor: gatewayAttestor)
+        _ = try await router.open(chat("pinned"))
+        _ = try await router.open(chat("unpinned"))
+        let replicas = harness.replicas.map(\.replica)
+        XCTAssertEqual(replicas, [
+            GatewayRouter.Replica(host: "x.example", reference: "tinfoil-inference/x", pinnedModel: "pinned"),
+            GatewayRouter.Replica(host: "x.example", reference: "tinfoil-inference/x", pinnedModel: "unpinned"),
+        ])
+        XCTAssertThrowsError(try policy.attestor(for: replicas[0]).checkPinVerifiability(Pin(repo: "tinfoilsh/pin-policy")))
+        XCTAssertNoThrow(try policy.attestor(for: replicas[0]).checkPinVerifiability(Pin(repo: "tinfoilsh/gateway-policy")))
+        XCTAssertThrowsError(try policy.attestor(for: replicas[1]).checkPinVerifiability(Pin(repo: "tinfoilsh/gateway-policy")))
+        XCTAssertNoThrow(try policy.attestor(for: replicas[1]).checkPinVerifiability(Pin(repo: "tinfoilsh/pin-policy")))
+    }
+
     func testRequestsForUnservedModelsAreRefused() async throws {
         let harness = Harness()
         let router = try harness.router(pins: ["other": ("tinfoilsh/other-repo", nil), "missing": ("tinfoilsh/missing", nil)])
@@ -440,9 +508,11 @@ final class GatewayRouterTests: XCTestCase {
         }
         let refusing = Attestor(verifier: FakeVerifier(refusedRepo: "tinfoilsh/bad"))
         XCTAssertEqual(message { try GatewayPolicy(pins: ["m": ("someone/x", nil)], attestor: refusing) },
-                       #"model pin "m" repository "someone/x" must belong to tinfoilsh/"#)
+                       #"model pin "m" reference "someone/x" must belong to tinfoil-inference/ or tinfoilsh/"#)
         XCTAssertEqual(message { try GatewayPolicy(pins: [" ": ("tinfoilsh/x", nil)], attestor: refusing) },
-                       #"model pin " " repository "tinfoilsh/x" must belong to tinfoilsh/"#)
+                       #"model pin " " must name a model"#)
+        XCTAssertEqual(message { try GatewayPolicy(pins: [" ": ("tinfoil-inference/x", nil)], attestor: refusing) },
+                       #"model pin " " must name a model"#)
         XCTAssertEqual(message { try GatewayPolicy(pins: ["m": ("tinfoilsh/bad", nil)], attestor: refusing) },
                        #"model "m": repo tinfoilsh/bad cannot be verified"#)
     }

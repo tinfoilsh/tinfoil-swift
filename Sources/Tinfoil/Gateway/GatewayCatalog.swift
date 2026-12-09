@@ -69,10 +69,10 @@ enum GatewayCatalog {
     static let referenceSyntax: GoAttestationVerifier? = try? GoAttestationVerifier()
 
     /// The pin that a replica running reference is verified against: a
-    /// `tinfoil-inference/` project for a model without a pin, and otherwise
-    /// the pinned repository alone. A repository pin is never widened to the
-    /// config registry project of the same name, since the two namespaces
-    /// have unrelated owners.
+    /// `tinfoil-inference/` project, the catalog's for a model without a pin
+    /// or a project pin's, or otherwise the pinned repository alone. Neither
+    /// is widened to the other namespace under the same name, since the two
+    /// namespaces have unrelated owners.
     static func pin(_ reference: String) -> Pin {
         if reference.hasPrefix(trustedProjectNamespace) {
             return Pin(project: reference)
