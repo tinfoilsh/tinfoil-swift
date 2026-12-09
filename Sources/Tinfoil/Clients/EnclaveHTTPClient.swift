@@ -271,6 +271,11 @@ public final class EnclaveHTTPClient: Sendable {
     /// applies, and cancelling the task stops it in the same way. The
     /// request's `timeoutInterval` also limits each wait for the body's next
     /// chunk.
+    ///
+    /// A sealed response with a status below 400 is returned only once the
+    /// first chunk of its body has authenticated. A first chunk that fails to
+    /// authenticate, or a body that ends or fails before it, makes this call
+    /// throw EHBP's error; a failure in a later chunk is thrown by `body`.
     public func recoverableBytes(for request: URLRequest) async throws -> RecoverableResponse {
         try await connection.recoverableBytes(for: request)
     }

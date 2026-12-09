@@ -497,8 +497,9 @@ final class EHBPURLSession: URLSessionProtocol, @unchecked Sendable {
     }
 
     /// Sends request as `data(for:)` does, replaying it once after a key
-    /// rejection, but returns once the response headers arrive, with the body
-    /// still streaming and the request's own session recovery token.
+    /// rejection, but returns once the response headers arrive, and for a
+    /// sealed response below 400 once its first chunk has authenticated, with
+    /// the body still streaming and the request's own session recovery token.
     func recoverableBytes(for request: URLRequest) async throws -> RecoverableResponse {
         try await EHBPReplayPolicy.send(
             request,

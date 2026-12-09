@@ -5,8 +5,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/tinfoilsh/encrypted-http-body-protocol.git",
       "state" : {
-        "revision" : "b7c8708f15accef6277d6a2398bd068291f5d9ff",
-        "version" : "0.7.2"
+        "revision" : "7e2f4f1b9a6fcff691954fcf3bc8dc1613e5b743",
+        "version" : "0.8.0"
       }
     },
     {

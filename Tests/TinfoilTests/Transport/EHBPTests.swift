@@ -813,6 +813,44 @@ final class EHBPTests: XCTestCase {
         XCTAssertEqual(body, Data("unauthorized".utf8))
     }
 
+    /// A sealed success response whose first chunk was sealed under a key
+    /// other than the one that the request was sealed to
+    private func forgedFirstChunk() -> LocalTestServer.Response {
+        .init(statusCode: 200, contentType: "text/event-stream", body: Data(), includeNonce: true, sealingKey: rotatedPrivateKey)
+    }
+
+    func testARecoverableResponseWhoseFirstChunkFailsToAuthenticateIsNeverReturned() async throws {
+        server.queuedResponses = [forgedFirstChunk()]
+
+        do {
+            let recoverable = try await pinnedSession().recoverableBytes(for: chatRequest())
+            XCTFail("A response with no authenticated chunk must not be returned, got \(recoverable.response.statusCode)")
+        } catch {
+            XCTAssertEqual((error as? EHBPError)?.code, .aeadDecryptFailed, "got \(error)")
+        }
+        XCTAssertEqual(server.requestStore.requests.count, 1, "An authentication failure is not replayed.")
+    }
+
+    func testAStreamedResponseWhoseFirstChunkFailsToAuthenticateNeverReachesTheDelegate() async throws {
+        server.queuedResponses = [forgedFirstChunk()]
+        let recorder = StreamingRecorder()
+        let session = makeStreamingSession(delegate: recorder)
+
+        do {
+            _ = try await session.data(for: chatRequest(), delegate: nil)
+            XCTFail("A response with no authenticated chunk must not be returned")
+        } catch {
+            XCTAssertEqual((error as? EHBPError)?.code, .aeadDecryptFailed, "got \(error)")
+        }
+        await fulfillment(of: [recorder.delegateCompleted], timeout: 2)
+
+        XCTAssertEqual(recorder.responseStatusCodes, [], "the unauthenticated status must not reach the delegate")
+        XCTAssertTrue(recorder.receivedData.isEmpty)
+        XCTAssertEqual(recorder.completionCount, 1)
+        XCTAssertEqual((recorder.completionError as? EHBPError)?.code, .aeadDecryptFailed)
+        XCTAssertEqual(server.requestStore.requests.count, 1, "An authentication failure is not replayed.")
+    }
+
     /// A state whose refresh waits on the returned gate, fulfilling the
     /// returned expectation once it starts.
     private func makeGatedRotatingState() -> (EHBPVerifiedState, XCTestExpectation, AsyncGate) {

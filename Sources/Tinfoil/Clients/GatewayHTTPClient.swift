@@ -220,7 +220,9 @@ public final class GatewayHTTPClient: Sendable {
 
     /// Sends a request as `data(for:)` does, returning once the response
     /// headers arrive with the body still streaming and the request's session
-    /// recovery token.
+    /// recovery token. As with `EnclaveHTTPClient.recoverableBytes(for:)`, a
+    /// sealed response below 400 is returned only once its first chunk has
+    /// authenticated.
     public func recoverableBytes(for request: URLRequest) async throws -> RecoverableResponse {
         try await router.open(request)
     }
