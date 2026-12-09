@@ -213,7 +213,7 @@ final class HybridHPKETests: XCTestCase {
         }
     }
 
-    func testAnHPKEPQKeyThatFailsTheMLKEMCheckFailsWithoutFallingBackAndNothingIsSent() async throws {
+    func testAnHPKEPQKeyThatFailsTheMLKEMCheckDoesntFallBackToTheHPKEKey() async throws {
         let facts = VerifiedFacts.stub(hpkePQPublicKey: VerificationReport.stubInvalidHybridHPKEKey)
         XCTAssertThrowsError(try facts.ehbpPublicKey(sealsMLKEM768X25519: true), "The hpke key is not used in its place.") { error in
             guard case TinfoilError.attestationError(let failure) = error else {
@@ -223,19 +223,6 @@ final class HybridHPKETests: XCTestCase {
         }
         XCTAssertEqual(try facts.ehbpPublicKey(sealsMLKEM768X25519: false), Data(hexString: VerificationReport.stubHPKEKey),
                        "Without MLKEM768-X25519 the hpke-pq key isn't used, so it isn't checked.")
-
-        guard HPKEKeyFormat.platformSupportsMLKEM768X25519 else {
-            return
-        }
-        let (network, connection) = try connection("hpke-pq-bad-mlkem", transportMode: .ehbp, baseURL: URL(string: server.baseURL)!)
-        do {
-            _ = try await connection.data(for: post())
-            XCTFail("an hpke-pq key that fails the ML-KEM check must not be sealed to")
-        } catch TinfoilError.attestationError(let failure) {
-            XCTAssertTrue(failure.message.contains("FIPS 203"), failure.message)
-        }
-        XCTAssertFalse(network.urls.isEmpty, "The enclave was verified.")
-        XCTAssertTrue(server.requestStore.requests.isEmpty, "Nothing is sent, to either key.")
     }
 
     func testBothItemsVerifyUnderEitherTransport() async throws {
@@ -280,22 +267,7 @@ final class HybridHPKETests: XCTestCase {
         let reply = Data(#"{"ok":true}"#.utf8)
         // The enclave also advertises an X25519 key in EHBP key discovery,
         // which the client must not consult: the attested item decides.
-        serveDiscoveryAnd { request in
-            guard let enc = request.headers[EHBPProtocol.encapsulatedKeyHeader].flatMap(Data.init(hexString:)),
-                  let recipient = try? HPKE.Recipient(
-                      privateKey: key,
-                      ciphersuite: .init(kem: .XWingMLKEM768X25519, kdf: .HKDF_SHA256, aead: .AES_GCM_256),
-                      info: Data(EHBPConstants.hpkeRequestInfo.utf8),
-                      encapsulatedKey: enc
-                  ),
-                  let secret = try? recipient.exportSecret(
-                      context: Data(EHBPConstants.exportLabel.utf8), outputByteCount: EHBPConstants.exportLength
-                  ),
-                  let body = try? self.sealedResponse(reply, exportedSecret: secret.withUnsafeBytes { Data($0) }, requestEnc: enc) else {
-                return .init(statusCode: 400, contentType: "text/plain", body: Data("not sealed to the hybrid key".utf8), includeNonce: false)
-            }
-            return .init(statusCode: 200, contentType: "application/json", body: body, includeNonce: true)
-        }
+        answerSealed(reply) { try Self.hybridSecret(key, enc: $0) }
         let report = VerificationReport.stub(hpkePublicKey: key.publicKey.rawRepresentation.hexString)
         XCTAssertEqual(report.verifiedFacts?.hpkePublicKeyFormat, VerifiedFacts.CryptoMaterial.mlkem768X25519HPKEFormat)
 
@@ -352,20 +324,22 @@ final class HybridHPKETests: XCTestCase {
         }
     }
 
+    /// A hybrid hpke key, or an hpke-pq key where the platform would seal
+    /// to it, that fails the ML-KEM check fails, and nothing is sent to
+    /// either key
     func testAHybridKeyThatFailsTheMLKEMCheckFailsAndNothingIsSent() async throws {
-        let (network, connection) = try connection(
-            "hpke-bad-mlkem",
-            transportMode: .ehbp,
-            baseURL: URL(string: server.baseURL)!
-        )
-        do {
-            _ = try await connection.data(for: post())
-            XCTFail("a hybrid key that fails the ML-KEM check must not be sealed to")
-        } catch TinfoilError.attestationError(let failure) {
-            XCTAssertTrue(failure.message.contains("FIPS 203"), failure.message)
+        let verdicts = ["hpke-bad-mlkem"] + (HPKEKeyFormat.platformSupportsMLKEM768X25519 ? ["hpke-pq-bad-mlkem"] : [])
+        for verdict in verdicts {
+            let (network, connection) = try connection(verdict, transportMode: .ehbp, baseURL: URL(string: server.baseURL)!)
+            do {
+                _ = try await connection.data(for: post())
+                XCTFail("\(verdict): a hybrid key that fails the ML-KEM check must not be sealed to")
+            } catch TinfoilError.attestationError(let failure) {
+                XCTAssertTrue(failure.message.contains("FIPS 203"), failure.message)
+            }
+            XCTAssertFalse(network.urls.isEmpty, "\(verdict): the enclave was verified.")
+            XCTAssertTrue(server.requestStore.requests.isEmpty, "\(verdict): nothing is sent.")
         }
-        XCTAssertFalse(network.urls.isEmpty, "The enclave was verified.")
-        XCTAssertTrue(server.requestStore.requests.isEmpty, "Nothing is sent.")
     }
 
     // MARK: - The item's checks
