@@ -33,7 +33,7 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/tinfoilsh/openai-swift-fork.git", exact: "0.0.15"),
-        .package(url: "https://github.com/tinfoilsh/encrypted-http-body-protocol.git", exact: "0.6.0"),
+        .package(url: "https://github.com/tinfoilsh/encrypted-http-body-protocol.git", exact: "0.7.2"),
     ],
     targets: [
         tinfoilGo,
