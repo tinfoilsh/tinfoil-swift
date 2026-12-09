@@ -176,7 +176,6 @@ final class GatewayClientTests: XCTestCase {
         )
     }
 
-    /// A chat request for model through client
     private func chat(_ model: String, through client: GatewayHTTPClient) -> URLRequest {
         var request = URLRequest(url: URL(string: "chat/completions", relativeTo: client.baseURL)!)
         request.httpMethod = "POST"
@@ -283,6 +282,7 @@ final class GatewayClientTests: XCTestCase {
             let verifier = FakeVerifier()
             let client = try await pinnedGateway(ModelPin(project: reference), serving: verdict, verifier: verifier)
             await assertRefusedAttestation(client)
+            XCTAssertFalse(verifier.pins.isEmpty)
             XCTAssertTrue(verifier.pins.allSatisfy { $0 == Pin(project: reference) }, "\(verifier.pins)")
             await client.close()
         }
@@ -298,6 +298,7 @@ final class GatewayClientTests: XCTestCase {
             verifier: verifier
         )
         await assertRefusedAttestation(client)
+        XCTAssertFalse(verifier.pins.isEmpty)
         XCTAssertTrue(verifier.pins.allSatisfy { $0 == Pin(project: "tinfoil-inference/pinned") }, "\(verifier.pins)")
         await client.close()
     }

@@ -93,6 +93,7 @@ final class GatewayRouterTests: XCTestCase {
         private var _replicas: [FakeReplica] = []
         private var _catalogReads = 0
         private var _sealedTo: [String] = []
+        private var _attestors: [Attestor] = []
         var failing: Set<String> = []
         var respond: @Sendable (URLRequest) -> (Int, [String: String]) = { _ in (200, [:]) }
         var catalog: Catalog = [
@@ -101,6 +102,9 @@ final class GatewayRouterTests: XCTestCase {
         ]
 
         var replicas: [FakeReplica] { lock.withLock { _replicas } }
+        /// The policy that each replica was made with, in the order of
+        /// `replicas`
+        var attestors: [Attestor] { lock.withLock { _attestors } }
         var catalogReads: Int { lock.withLock { _catalogReads } }
 
         /// Hosts that a request was sealed to, in the order of the sends
@@ -124,11 +128,14 @@ final class GatewayRouterTests: XCTestCase {
                     return self.catalog
                 },
                 secret: "",
-                makeReplica: { replica, _ in
+                makeReplica: { replica, attestor in
                     let fake = FakeReplica(replica, fails: self.failing.contains(replica.host), respond: self.respond) { host in
                         self.lock.withLock { self._sealedTo.append(host) }
                     }
-                    self.lock.withLock { self._replicas.append(fake) }
+                    self.lock.withLock {
+                        self._replicas.append(fake)
+                        self._attestors.append(attestor)
+                    }
                     return fake
                 }
             )
@@ -446,7 +453,6 @@ final class GatewayRouterTests: XCTestCase {
         // Each policy refuses a different repository, which tells them apart.
         let pinAttestor = Attestor(verifier: FakeVerifier(refusedRepo: "tinfoilsh/pin-policy"))
         let gatewayAttestor = Attestor(verifier: FakeVerifier(refusedRepo: "tinfoilsh/gateway-policy"))
-        let policy = try GatewayPolicy(pins: ["pinned": ("tinfoil-inference/x", pinAttestor)], attestor: gatewayAttestor)
         let router = try harness.router(pins: ["pinned": ("tinfoil-inference/x", pinAttestor)], attestor: gatewayAttestor)
         _ = try await router.open(chat("pinned"))
         _ = try await router.open(chat("unpinned"))
@@ -455,10 +461,12 @@ final class GatewayRouterTests: XCTestCase {
             GatewayRouter.Replica(host: "x.example", reference: "tinfoil-inference/x", pinnedModel: "pinned"),
             GatewayRouter.Replica(host: "x.example", reference: "tinfoil-inference/x", pinnedModel: "unpinned"),
         ])
-        XCTAssertThrowsError(try policy.attestor(for: replicas[0]).checkPinVerifiability(Pin(repo: "tinfoilsh/pin-policy")))
-        XCTAssertNoThrow(try policy.attestor(for: replicas[0]).checkPinVerifiability(Pin(repo: "tinfoilsh/gateway-policy")))
-        XCTAssertThrowsError(try policy.attestor(for: replicas[1]).checkPinVerifiability(Pin(repo: "tinfoilsh/gateway-policy")))
-        XCTAssertNoThrow(try policy.attestor(for: replicas[1]).checkPinVerifiability(Pin(repo: "tinfoilsh/pin-policy")))
+        let attestors = harness.attestors
+        XCTAssertEqual(attestors.count, 2)
+        XCTAssertThrowsError(try attestors[0].checkPinVerifiability(Pin(repo: "tinfoilsh/pin-policy")), "The pin's replica has the pin's policy.")
+        XCTAssertNoThrow(try attestors[0].checkPinVerifiability(Pin(repo: "tinfoilsh/gateway-policy")))
+        XCTAssertThrowsError(try attestors[1].checkPinVerifiability(Pin(repo: "tinfoilsh/gateway-policy")), "The unpinned replica has the gateway's policy.")
+        XCTAssertNoThrow(try attestors[1].checkPinVerifiability(Pin(repo: "tinfoilsh/pin-policy")))
     }
 
     func testRequestsForUnservedModelsAreRefused() async throws {
