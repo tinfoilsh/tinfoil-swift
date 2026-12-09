@@ -203,14 +203,23 @@ final class HybridHPKETests: XCTestCase {
         }
     }
 
-    func testAnHPKEPQItemWithoutAnHPKEItemFails() {
-        let facts = VerifiedFacts.stub(hpkePublicKey: "", hpkePQPublicKey: VerificationReport.stubHybridHPKEKey)
-        XCTAssertThrowsError(try facts.checkHPKEItems()) { error in
-            guard case TinfoilError.attestationError(let failure) = error else {
-                return XCTFail("expected an attestation error, got \(error)")
+    /// Without an hpke item, EHBP has no key to seal to, even with an
+    /// hpke-pq item, while the TLS transport still accepts the document.
+    func testADocumentWithoutAnHPKEItemFailsOnlyUnderEHBP() async throws {
+        for verdict in ["tls-only", "hpke-pq-only"] {
+            let (_, tls) = try connection(verdict, transportMode: .tls)
+            _ = try await tls.ensureUsable()
+
+            let (_, ehbp) = try connection(verdict, transportMode: .ehbp)
+            do {
+                _ = try await ehbp.ensureUsable()
+                XCTFail("\(verdict): EHBP must not be offered without an hpke item")
+            } catch TinfoilError.attestationError(let failure) {
+                XCTAssertTrue(failure.message.contains("no HPKE public key"), failure.message)
             }
-            XCTAssertTrue(failure.message.contains("no hpke item"), failure.message)
         }
+        let pqOnly = VerifiedFacts.stub(hpkePublicKey: "", hpkePQPublicKey: VerificationReport.stubHybridHPKEKey)
+        XCTAssertThrowsError(try pqOnly.ehbpPublicKey(sealsMLKEM768X25519: true), "The hpke-pq key alone is not sealed to.")
     }
 
     func testAnHPKEPQKeyThatFailsTheMLKEMCheckDoesntFallBackToTheHPKEKey() async throws {
@@ -365,7 +374,7 @@ final class HybridHPKETests: XCTestCase {
         }
         XCTAssertNoThrow(try VerifiedFacts.stub(hpkePublicKey: VerificationReport.stubHPKEKey).checkHPKEItems())
         XCTAssertNoThrow(try VerifiedFacts.stub(hpkePublicKey: VerificationReport.stubHybridHPKEKey).checkHPKEItems())
-        XCTAssertThrowsError(try VerifiedFacts.stub(hpkePublicKey: "").checkHPKEItems(), "Every document must carry an hpke item.")
+        XCTAssertNoThrow(try VerifiedFacts.stub(hpkePublicKey: "").checkHPKEItems(), "A TLS-only enclave endorses no HPKE key.")
     }
 
     func testTheMLKEMCheckRejectsACoefficientNotBelowQ() throws {

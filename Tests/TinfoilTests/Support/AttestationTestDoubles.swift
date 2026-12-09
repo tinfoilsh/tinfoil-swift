@@ -84,6 +84,8 @@ final class FakeVerifier: AttestationVerifier, @unchecked Sendable {
             return .stub(repo: repo, expiresAt: now().addingTimeInterval(3600), hpkePublicKeyFormat: VerificationReport.unknownHPKEFormat)
         case "hpke-pq":
             return .stub(repo: repo, expiresAt: now().addingTimeInterval(3600), hpkePQPublicKey: VerificationReport.stubHybridHPKEKey)
+        case "hpke-pq-only":
+            return .stub(repo: repo, expiresAt: now().addingTimeInterval(3600), hpkePublicKey: "", hpkePQPublicKey: VerificationReport.stubHybridHPKEKey)
         case "hpke-pq-bad-mlkem":
             return .stub(repo: repo, expiresAt: now().addingTimeInterval(3600), hpkePQPublicKey: VerificationReport.stubInvalidHybridHPKEKey)
         case "hpke-pq-x25519":

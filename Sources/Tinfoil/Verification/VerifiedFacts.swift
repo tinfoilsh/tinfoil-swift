@@ -210,14 +210,15 @@ public struct VerifiedFacts: Sendable, Equatable {
     public let tlsPublicKeyFingerprint: String
     /// HPKE key that EHBP seals request bodies to, lowercase hex: the data of
     /// the `cryptoMaterial` item with id "hpke", in the format that
-    /// `hpkePublicKeyFormat` names. Every verified enclave endorses one; on
-    /// a platform that can seal to MLKEM768-X25519, EHBP prefers
-    /// `hpkePQPublicKey` when there is one. The JSON form has it only in
-    /// `crypto_material`.
+    /// `hpkePublicKeyFormat` names, or empty for an enclave that endorses
+    /// only a TLS key, which EHBP can't reach. On a platform that can seal
+    /// to MLKEM768-X25519, EHBP prefers `hpkePQPublicKey` when there is one.
+    /// The JSON form has it only in `crypto_material`.
     public let hpkePublicKey: String
     /// The format of `hpkePublicKey`, which names the KEM that EHBP seals
     /// to: `CryptoMaterial.x25519HPKEFormat` or
-    /// `CryptoMaterial.mlkem768X25519HPKEFormat`
+    /// `CryptoMaterial.mlkem768X25519HPKEFormat`, or empty when
+    /// `hpkePublicKey` is
     public let hpkePublicKeyFormat: String
     /// Post-quantum HPKE key, lowercase hex: the data of the
     /// `cryptoMaterial` item with id "hpke-pq", which is always in the

@@ -415,9 +415,10 @@ extension VerificationReport {
         func facts() throws -> VerifiedFacts {
             let material = cryptoMaterial.map { VerifiedFacts.CryptoMaterial(id: $0.id, format: $0.format, data: $0.data) }
             // The channel keys are crypto material items, found by id and
-            // format. The hpke key is in either HPKE format and the hpke-pq
-            // key in the MLKEM768-X25519 format; the attestor rejects
-            // facts without an hpke item, and either item in another format.
+            // format; a TLS-only enclave endorses no HPKE key. The hpke key
+            // is in either HPKE format and the hpke-pq key in the
+            // MLKEM768-X25519 format; the attestor rejects either item in
+            // another format.
             func data(id: String, format: String) -> String {
                 material.first { $0.id == id && $0.format == format }?.data ?? ""
             }
