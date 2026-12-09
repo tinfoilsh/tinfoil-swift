@@ -13,7 +13,7 @@ enum TinfoilConstants {
 
     /// Version of this SDK. The release workflow requires the release tag to be
     /// `v` followed by this value.
-    static let sdkVersion = "0.9.0-rc.8"
+    static let sdkVersion = "0.9.0"
 
     /// Serves a candidate router together with its attestation document, at
     /// `router-attestation` under it, when no router source is configured
