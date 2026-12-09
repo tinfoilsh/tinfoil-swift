@@ -819,6 +819,15 @@ final class EHBPTests: XCTestCase {
         .init(statusCode: 200, contentType: "text/event-stream", body: Data(), includeNonce: true, sealingKey: rotatedPrivateKey)
     }
 
+    /// Whether error is the attestation error of a chunk that failed to
+    /// authenticate
+    private static func isAuthenticationFailure(_ error: Error?) -> Bool {
+        guard case .attestationError(let details)? = error as? TinfoilError else {
+            return false
+        }
+        return details.message.contains(EHBPErrorCode.aeadDecryptFailed.rawValue)
+    }
+
     func testARecoverableResponseWhoseFirstChunkFailsToAuthenticateIsNeverReturned() async throws {
         server.queuedResponses = [forgedFirstChunk()]
 
@@ -826,7 +835,7 @@ final class EHBPTests: XCTestCase {
             let recoverable = try await pinnedSession().recoverableBytes(for: chatRequest())
             XCTFail("A response with no authenticated chunk must not be returned, got \(recoverable.response.statusCode)")
         } catch {
-            XCTAssertEqual((error as? EHBPError)?.code, .aeadDecryptFailed, "got \(error)")
+            XCTAssertTrue(Self.isAuthenticationFailure(error), "got \(error)")
         }
         XCTAssertEqual(server.requestStore.requests.count, 1, "An authentication failure is not replayed.")
     }
@@ -840,14 +849,14 @@ final class EHBPTests: XCTestCase {
             _ = try await session.data(for: chatRequest(), delegate: nil)
             XCTFail("A response with no authenticated chunk must not be returned")
         } catch {
-            XCTAssertEqual((error as? EHBPError)?.code, .aeadDecryptFailed, "got \(error)")
+            XCTAssertTrue(Self.isAuthenticationFailure(error), "got \(error)")
         }
         await fulfillment(of: [recorder.delegateCompleted], timeout: 2)
 
         XCTAssertEqual(recorder.responseStatusCodes, [], "the unauthenticated status must not reach the delegate")
         XCTAssertTrue(recorder.receivedData.isEmpty)
         XCTAssertEqual(recorder.completionCount, 1)
-        XCTAssertEqual((recorder.completionError as? EHBPError)?.code, .aeadDecryptFailed)
+        XCTAssertTrue(Self.isAuthenticationFailure(recorder.completionError), "got \(String(describing: recorder.completionError))")
         XCTAssertEqual(server.requestStore.requests.count, 1, "An authentication failure is not replayed.")
     }
 

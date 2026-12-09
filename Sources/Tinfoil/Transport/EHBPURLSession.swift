@@ -172,6 +172,56 @@ func refusedRedirect(_ response: HTTPURLResponse, origin baseURL: String) -> Tin
     )
 }
 
+/// Returns error as a `TinfoilError.attestationError` when it reports that a
+/// response failed EHBP's authentication: a response nonce that is missing,
+/// repeated or invalid, or a chunk that doesn't decrypt or that breaks the
+/// framing's bounds. Such a response may not come from the attested key, so
+/// it fails closed. A body that ends early, which the network can cause, is a
+/// `TinfoilError.networkError`. Any other error, such as the caller's
+/// cancellation or a key-configuration mismatch, is returned as it is.
+func classifyEHBP(_ error: Error) -> Error {
+    guard let ehbpError = error as? EHBPError, let code = ehbpError.code else {
+        return error
+    }
+    let description = ehbpError.errorDescription ?? ehbpError.detail
+    switch code {
+    case .missingResponseNonce, .invalidResponseNonce, .duplicateResponseNonce,
+         .aeadDecryptFailed, .chunkTooLarge, .sequenceOverflow:
+        return TinfoilError.attestation("the response failed EHBP authentication: \(description)")
+    case .framingTruncated:
+        return TinfoilError.network("the EHBP response ended early: \(description)")
+    default:
+        return error
+    }
+}
+
+/// body, with the errors of its reads classified as `classifyEHBP` does.
+/// Releasing the returned stream releases body, which ends its transfer.
+func classifyingEHBPErrors(_ body: AsyncThrowingStream<Data, Error>) -> AsyncThrowingStream<Data, Error> {
+    let reader = EHBPBodyReader(body)
+    return AsyncThrowingStream(unfolding: {
+        do {
+            return try await reader.next()
+        } catch {
+            throw classifyEHBP(error)
+        }
+    })
+}
+
+/// Reads a body for `classifyingEHBPErrors`. It is read by one task at a
+/// time, as an `AsyncThrowingStream` is.
+private final class EHBPBodyReader: @unchecked Sendable {
+    private var iterator: AsyncThrowingStream<Data, Error>.AsyncIterator
+
+    init(_ body: AsyncThrowingStream<Data, Error>) {
+        iterator = body.makeAsyncIterator()
+    }
+
+    func next() async throws -> Data? {
+        try await iterator.next()
+    }
+}
+
 /// Pins a static endpoint/key pair as the initial verified state. Building a
 /// throwaway client runs the same URL and key checks that requests rely
 /// on later, so a misconfiguration fails at construction rather than on first use.
@@ -243,6 +293,8 @@ private enum EHBPReplayPolicy {
                 continue
             } catch let error as EHBPError where error.code == .unexpectedRedirect {
                 throw TinfoilError.configuration(sealedRequestRedirected)
+            } catch {
+                throw classifyEHBP(error)
             }
             if let response = sent.response as? HTTPURLResponse, let refusal = refusedRedirect(response, origin: baseURL) {
                 throw refusal
@@ -359,7 +411,7 @@ internal final class EHBPStreamingSession: StreamingSession, @unchecked Sendable
                     timeoutInterval: prepared.timeoutInterval,
                     body: prepared.body
                 )
-                return ((stream, response as URLResponse), response)
+                return ((classifyingEHBPErrors(stream), response as URLResponse), response)
             }
         }
     }
@@ -521,7 +573,7 @@ final class EHBPURLSession: URLSessionProtocol, @unchecked Sendable {
             let recoverable = RecoverableResponse(
                 response: response,
                 recoveryToken: try? prepared.client.getSessionRecoveryToken(),
-                body: stream
+                body: classifyingEHBPErrors(stream)
             )
             return (recoverable, response)
         }
