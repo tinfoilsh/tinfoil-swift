@@ -11,8 +11,8 @@ let environment = ProcessInfo.processInfo.environment
 // also compiles the tests that run the conformance vectors through it.
 let releasedTinfoilGo = Target.binaryTarget(
     name: "TinfoilGo",
-    url: "https://github.com/tinfoilsh/tinfoil-go/releases/download/v0.18.0/TinfoilGo.xcframework.zip",
-    checksum: "b711811155117c214ceea42a49dbd017e7f529af4a718d5cba8ce3dff34e2119")
+    url: "https://github.com/tinfoilsh/tinfoil-go/releases/download/v0.18.1/TinfoilGo.xcframework.zip",
+    checksum: "8cb97b0024e077be9d632fb705f90797350629d7943e03c9b7122495ee051e65")
 let tinfoilGo: Target = if let path = environment["TINFOIL_GO_XCFRAMEWORK"], !path.isEmpty {
     .binaryTarget(name: "TinfoilGo", path: path)
 } else {
