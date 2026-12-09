@@ -240,7 +240,7 @@ final class VerificationDecodingTests: XCTestCase {
         XCTAssertEqual(verification.hpkePublicKeyFormat, VerifiedFacts.CryptoMaterial.mlkem768X25519HPKEFormat)
         XCTAssertEqual(verification.cryptoMaterial.last, .init(id: "extra", format: "https://example.com/key/other/v1", data: "abcd"),
                        "An extra item in an unknown format is preserved.")
-        XCTAssertNoThrow(try verification.checkHPKEItem(), "An item with another id is ignored, whatever its format.")
+        XCTAssertNoThrow(try verification.checkHPKEItems(), "An item with another id is ignored, whatever its format.")
 
         let x25519 = try facts(payload([
             "crypto_material": [["id": "hpke", "format": "https://tinfoil.sh/key/x25519-hpke/v1", "data": String(repeating: "42", count: 32)]],
@@ -250,9 +250,28 @@ final class VerificationDecodingTests: XCTestCase {
         let unknown = try facts(payload([
             "crypto_material": [["id": "hpke", "format": "https://tinfoil.sh/key/unknown-hpke/v1", "data": "42"]],
         ]))
+        let pq = try facts(payload([
+            "crypto_material": [
+                ["id": "hpke", "format": "https://tinfoil.sh/key/x25519-hpke/v1", "data": String(repeating: "42", count: 32)],
+                ["id": "hpke-pq", "format": "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1", "data": hybrid],
+            ],
+        ]))
+        XCTAssertEqual(pq.hpkePublicKey, String(repeating: "42", count: 32))
+        XCTAssertEqual(pq.hpkePQPublicKey, hybrid, "The hpke-pq key is lifted from crypto_material.")
+        XCTAssertNoThrow(try pq.checkHPKEItems())
+
+        let pqInX25519 = try facts(payload([
+            "crypto_material": [
+                ["id": "hpke", "format": "https://tinfoil.sh/key/x25519-hpke/v1", "data": String(repeating: "42", count: 32)],
+                ["id": "hpke-pq", "format": "https://tinfoil.sh/key/x25519-hpke/v1", "data": String(repeating: "42", count: 32)],
+            ],
+        ]))
+        XCTAssertEqual(pqInX25519.hpkePQPublicKey, "", "Only an hpke-pq item in the MLKEM768-X25519 format is the hpke-pq key.")
+        XCTAssertThrowsError(try pqInX25519.checkHPKEItems())
+
         XCTAssertEqual(unknown.hpkePublicKey, "")
         XCTAssertEqual(unknown.hpkePublicKeyFormat, "")
-        XCTAssertThrowsError(try unknown.checkHPKEItem())
+        XCTAssertThrowsError(try unknown.checkHPKEItems())
     }
 
     func testRejectsAMeasurementOfAnUnknownPlatform() throws {
@@ -322,7 +341,7 @@ final class VerificationDecodingTests: XCTestCase {
                 "artifact": ["source": "endorsement", "repo": "tinfoilsh/confidential-model-router", "tag": "v1.2.3", "digest": "abc123"],
                 "code_measurement": ["platform": "tdx", "rtmr1": "bb", "rtmr2": "cc"],
             ],
-            "measured": ["tls_public_key_fp": "deadbeef", "hpke_public_key_fp": "f00d"],
+            "measured": ["tls_public_key_fp": "deadbeef", "hpke_public_key_fp": "f00d", "hpke_pq_public_key_fp": "beef"],
         ]
         XCTAssertThrowsError(try decode(rejection(partialFacts: partial))) { error in
             guard case TinfoilError.attestationError(let failure) = error else {
@@ -348,7 +367,7 @@ final class VerificationDecodingTests: XCTestCase {
             XCTAssertNil(expected?.config)
             XCTAssertEqual(
                 report.partialFacts?.measured,
-                MeasuredFacts(cpu: nil, tlsPublicKeyFingerprint: "deadbeef", hpkePublicKeyFingerprint: "f00d"),
+                MeasuredFacts(cpu: nil, tlsPublicKeyFingerprint: "deadbeef", hpkePublicKeyFingerprint: "f00d", hpkePQPublicKeyFingerprint: "beef"),
                 "A report holds fingerprints, and no CPU measurement before the quote passed."
             )
         }

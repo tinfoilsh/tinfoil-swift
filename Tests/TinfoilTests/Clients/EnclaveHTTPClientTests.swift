@@ -84,14 +84,15 @@ final class EnclaveHTTPClientTests: XCTestCase {
         }
     }
 
-    func testEHBPNeedsAnEnclaveThatEndorsesAnHPKEKey() async throws {
-        do {
-            _ = try await EnclaveHTTPClient(verifying: connection(approving("tls-only"), transportMode: .ehbp))
-            XCTFail("EHBP must not be offered by an enclave without an HPKE key")
-        } catch TinfoilError.attestationError(let failure) {
-            XCTAssertTrue(failure.message.contains("HPKE"), failure.message)
+    func testAnEnclaveWithoutAnHPKEKeyFailsUnderEitherTransport() async throws {
+        for transportMode in [TransportMode.ehbp, .tls] {
+            do {
+                _ = try await EnclaveHTTPClient(verifying: connection(approving("tls-only"), transportMode: transportMode))
+                XCTFail("a document without an hpke item must fail under \(transportMode)")
+            } catch TinfoilError.attestationError(let failure) {
+                XCTAssertTrue(failure.message.contains("HPKE"), failure.message)
+            }
         }
-        _ = try await EnclaveHTTPClient(verifying: connection(approving("tls-only")))
     }
 
     func testARouterIsPickedAndVerifiedBeforeItIsReturned() async throws {

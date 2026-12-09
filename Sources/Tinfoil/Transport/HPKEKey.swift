@@ -1,7 +1,8 @@
 import Foundation
 import EHBP
 
-/// The HPKE key formats that an `hpke` crypto material item may carry. The
+/// The HPKE key formats that an `hpke` or `hpke-pq` crypto material item
+/// may carry. The
 /// format names the KEM that EHBP seals request bodies to; each format has a
 /// key size of its own, so a key's size also tells EHBP its KEM.
 enum HPKEKeyFormat {
@@ -66,14 +67,22 @@ enum HPKEKeyFormat {
 }
 
 extension VerifiedFacts {
-    /// Rejects facts whose `hpke` item EHBP couldn't seal to under any
-    /// platform: a second `hpke` item, an `hpke` item in a format that isn't
-    /// an HPKE key format, or one whose data isn't hex of the format's size.
-    /// This applies under either transport. Items with other ids are ignored.
-    func checkHPKEItem() throws {
-        let items = cryptoMaterial.filter { $0.id == "hpke" }
+    /// The id of the required HPKE key item, in either HPKE format
+    static let hpkeItemID = "hpke"
+    /// The id of the optional post-quantum HPKE key item, in the
+    /// MLKEM768-X25519 format only
+    static let hpkePQItemID = "hpke-pq"
+
+    /// Rejects facts whose HPKE key items EHBP couldn't seal to on any
+    /// platform: no `hpke` item, a second `hpke` item, an `hpke` item in a
+    /// format that isn't an HPKE key format, an `hpke-pq` item in any format
+    /// but MLKEM768-X25519, or an item whose data isn't hex of its format's
+    /// size. This applies under either transport. Items with other ids are
+    /// ignored.
+    func checkHPKEItems() throws {
+        let items = cryptoMaterial.filter { $0.id == Self.hpkeItemID }
         guard let item = items.first else {
-            return
+            throw TinfoilError.attestation("the document endorses no HPKE key (no hpke item)")
         }
         guard items.count == 1 else {
             throw TinfoilError.attestation("the document endorses more than one HPKE key")
@@ -84,22 +93,34 @@ extension VerifiedFacts {
         guard let key = Data(hexString: item.data), key.count == size else {
             throw TinfoilError.attestation("invalid HPKE public key (expected \(size) bytes for \(item.format))")
         }
+        if let pq = cryptoMaterial.first(where: { $0.id == Self.hpkePQItemID }) {
+            guard pq.format == CryptoMaterial.mlkem768X25519HPKEFormat else {
+                throw TinfoilError.attestation("the document's hpke-pq key is not in the MLKEM768-X25519 format: \(pq.format)")
+            }
+            guard let key = Data(hexString: pq.data), key.count == EHBPConstants.publicKeyLengthMLKEM768X25519 else {
+                throw TinfoilError.attestation("invalid hpke-pq public key (expected \(EHBPConstants.publicKeyLengthMLKEM768X25519) bytes)")
+            }
+        }
     }
 
-    /// The HPKE key that EHBP seals request bodies to. Facts that endorse
-    /// none, or a hybrid key that fails the ML-KEM key check, can't be used
-    /// with EHBP. A hybrid key that this OS can't seal to is returned: such
-    /// facts still verify, and only a request sealed to the key fails.
-    func ehbpPublicKey() throws -> Data {
-        try checkHPKEItem()
-        guard !hpkePublicKey.isEmpty, let size = HPKEKeyFormat.keySize(of: hpkePublicKeyFormat) else {
-            throw TinfoilError.attestation("Server does not support EHBP (no HPKE public key)")
+    /// The HPKE key that EHBP seals request bodies to: the `hpke-pq` key
+    /// when the facts endorse one and this platform can seal to
+    /// MLKEM768-X25519, and otherwise the `hpke` key. A hybrid key that is
+    /// chosen and fails the ML-KEM key check can't be used with EHBP, and
+    /// the `hpke` key is never used in its place. A hybrid `hpke` key that
+    /// this platform can't seal to is returned: such facts still verify,
+    /// and only a request sealed to the key fails.
+    func ehbpPublicKey(sealsMLKEM768X25519: Bool = HPKEKeyFormat.platformSupportsMLKEM768X25519) throws -> Data {
+        try checkHPKEItems()
+        let chosen = sealsMLKEM768X25519 && !hpkePQPublicKey.isEmpty
+            ? (name: Self.hpkePQItemID, hex: hpkePQPublicKey, format: CryptoMaterial.mlkem768X25519HPKEFormat)
+            : (name: Self.hpkeItemID, hex: hpkePublicKey, format: hpkePublicKeyFormat)
+        guard let size = HPKEKeyFormat.keySize(of: chosen.format),
+              let key = Data(hexString: chosen.hex), key.count == size else {
+            throw TinfoilError.attestation("invalid \(chosen.name) public key")
         }
-        guard let key = Data(hexString: hpkePublicKey), key.count == size else {
-            throw TinfoilError.attestation("invalid HPKE public key (expected \(size) bytes for \(hpkePublicKeyFormat))")
-        }
-        if hpkePublicKeyFormat == CryptoMaterial.mlkem768X25519HPKEFormat, !HPKEKeyFormat.passesMLKEMKeyCheck(key) {
-            throw TinfoilError.attestation("invalid HPKE public key: its ML-KEM-768 part fails the FIPS 203 encapsulation key check")
+        if chosen.format == CryptoMaterial.mlkem768X25519HPKEFormat, !HPKEKeyFormat.passesMLKEMKeyCheck(key) {
+            throw TinfoilError.attestation("invalid \(chosen.name) public key: its ML-KEM-768 part fails the FIPS 203 encapsulation key check")
         }
         return key
     }

@@ -57,7 +57,7 @@ final class HybridHPKETests: XCTestCase {
     /// The session that seals to the key of report, as a verified client's does
     private func session(for report: VerificationReport, sealsMLKEM768X25519: Bool = true, refreshes: AsyncRefreshCounter? = nil) throws -> EHBPURLSession {
         let state = EHBPVerifiedState(
-            endpoint: try EHBPVerifiedEndpoint(enclaveURL: server.baseURL, verification: report),
+            endpoint: try EHBPVerifiedEndpoint(enclaveURL: server.baseURL, verification: report, sealsMLKEM768X25519: sealsMLKEM768X25519),
             refresh: { stale in
                 await refreshes?.increment()
                 return stale
@@ -96,6 +96,154 @@ final class HybridHPKETests: XCTestCase {
                 return .init(statusCode: 200, contentType: EHBPProtocol.keysMediaType, body: config, includeNonce: false)
             }
             return answer(request)
+        }
+    }
+
+    /// Answers every request, other than EHBP key discovery, with reply
+    /// sealed under the HPKE context that open derives from the request's
+    /// encapsulated key, or with a 400 when open fails
+    private func answerSealed(_ reply: Data, open: @escaping (Data) throws -> Data) {
+        serveDiscoveryAnd { request in
+            guard let enc = request.headers[EHBPProtocol.encapsulatedKeyHeader].flatMap(Data.init(hexString:)),
+                  let secret = try? open(enc),
+                  let body = try? self.sealedResponse(reply, exportedSecret: secret, requestEnc: enc) else {
+                return .init(statusCode: 400, contentType: "text/plain", body: Data("not sealed to the expected key".utf8), includeNonce: false)
+            }
+            return .init(statusCode: 200, contentType: "application/json", body: body, includeNonce: true)
+        }
+    }
+
+    /// The exported secret of a request that is sealed to key with X25519
+    private static func x25519Secret(_ key: Curve25519.KeyAgreement.PrivateKey, enc: Data) throws -> Data {
+        let recipient = try HPKE.Recipient(
+            privateKey: key,
+            ciphersuite: .init(kem: .Curve25519_HKDF_SHA256, kdf: .HKDF_SHA256, aead: .AES_GCM_256),
+            info: Data(EHBPConstants.hpkeRequestInfo.utf8),
+            encapsulatedKey: enc
+        )
+        return try recipient.exportSecret(
+            context: Data(EHBPConstants.exportLabel.utf8), outputByteCount: EHBPConstants.exportLength
+        ).withUnsafeBytes { Data($0) }
+    }
+
+    /// The exported secret of a request that is sealed to key with
+    /// MLKEM768-X25519
+    @available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *)
+    private static func hybridSecret(_ key: XWingMLKEM768X25519.PrivateKey, enc: Data) throws -> Data {
+        let recipient = try HPKE.Recipient(
+            privateKey: key,
+            ciphersuite: .init(kem: .XWingMLKEM768X25519, kdf: .HKDF_SHA256, aead: .AES_GCM_256),
+            info: Data(EHBPConstants.hpkeRequestInfo.utf8),
+            encapsulatedKey: enc
+        )
+        return try recipient.exportSecret(
+            context: Data(EHBPConstants.exportLabel.utf8), outputByteCount: EHBPConstants.exportLength
+        ).withUnsafeBytes { Data($0) }
+    }
+
+    // MARK: - The hpke-pq item
+
+    func testBothItemsSealToTheHPKEPQKeyAndTheResponseDecrypts() async throws {
+        guard #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) else {
+            throw XCTSkip("MLKEM768-X25519 needs macOS or iOS 26")
+        }
+        let x25519 = Curve25519.KeyAgreement.PrivateKey()
+        let hybrid = try XWingMLKEM768X25519.PrivateKey()
+        let reply = Data(#"{"ok":"pq"}"#.utf8)
+        // Only the hybrid key opens the request; discovery offers X25519.
+        answerSealed(reply) { try Self.hybridSecret(hybrid, enc: $0) }
+        let report = VerificationReport.stub(
+            hpkePublicKey: x25519.publicKey.rawRepresentation.hexString,
+            hpkePQPublicKey: hybrid.publicKey.rawRepresentation.hexString
+        )
+        XCTAssertEqual(report.verifiedFacts?.hpkePQPublicKey, hybrid.publicKey.rawRepresentation.hexString)
+
+        let (data, response) = try await session(for: report).data(for: post(), delegate: nil)
+
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(data, reply, "The response sealed under the hpke-pq key decrypts.")
+        let requests = server.requestStore.requests
+        XCTAssertEqual(requests.map(\.path), ["/v1/chat/completions"], "EHBP key discovery is not consulted.")
+        XCTAssertEqual(try encapsulatedKey(of: requests.first).count, 1120, "Sealed with MLKEM768-X25519, kem_id 0x647a.")
+    }
+
+    func testBothItemsWithoutMLKEM768X25519SealToTheHPKEKeyAndTheResponseDecrypts() async throws {
+        let x25519 = Curve25519.KeyAgreement.PrivateKey()
+        let reply = Data(#"{"ok":"x25519"}"#.utf8)
+        answerSealed(reply) { try Self.x25519Secret(x25519, enc: $0) }
+        let report = VerificationReport.stub(
+            hpkePublicKey: x25519.publicKey.rawRepresentation.hexString,
+            hpkePQPublicKey: VerificationReport.stubHybridHPKEKey
+        )
+        let refreshes = AsyncRefreshCounter()
+
+        let (data, response) = try await session(for: report, sealsMLKEM768X25519: false, refreshes: refreshes)
+            .data(for: post(), delegate: nil)
+
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(data, reply, "The response sealed under the hpke key decrypts.")
+        let requests = server.requestStore.requests
+        XCTAssertEqual(requests.map(\.path), ["/v1/chat/completions"], "EHBP key discovery is not consulted.")
+        XCTAssertEqual(try encapsulatedKey(of: requests.first).count, 32, "Sealed with DHKEM(X25519), kem_id 0x0020.")
+        let refreshCount = await refreshes.value
+        XCTAssertEqual(refreshCount, 0)
+    }
+
+    func testAnHPKEPQItemInAnotherFormatFailsUnderEitherTransport() async throws {
+        for verdict in ["hpke-pq-x25519", "hpke-pq-unknown"] {
+            for transportMode in [TransportMode.tls, .ehbp] {
+                let (_, connection) = try connection(verdict, transportMode: transportMode)
+                do {
+                    _ = try await connection.ensureUsable()
+                    XCTFail("\(verdict) must fail under \(transportMode)")
+                } catch TinfoilError.attestationError(let failure) {
+                    XCTAssertTrue(failure.message.contains("hpke-pq"), failure.message)
+                }
+            }
+        }
+    }
+
+    func testAnHPKEPQItemWithoutAnHPKEItemFails() {
+        let facts = VerifiedFacts.stub(hpkePublicKey: "", hpkePQPublicKey: VerificationReport.stubHybridHPKEKey)
+        XCTAssertThrowsError(try facts.checkHPKEItems()) { error in
+            guard case TinfoilError.attestationError(let failure) = error else {
+                return XCTFail("expected an attestation error, got \(error)")
+            }
+            XCTAssertTrue(failure.message.contains("no hpke item"), failure.message)
+        }
+    }
+
+    func testAnHPKEPQKeyThatFailsTheMLKEMCheckFailsWithoutFallingBackAndNothingIsSent() async throws {
+        let facts = VerifiedFacts.stub(hpkePQPublicKey: VerificationReport.stubInvalidHybridHPKEKey)
+        XCTAssertThrowsError(try facts.ehbpPublicKey(sealsMLKEM768X25519: true), "The hpke key is not used in its place.") { error in
+            guard case TinfoilError.attestationError(let failure) = error else {
+                return XCTFail("expected an attestation error, got \(error)")
+            }
+            XCTAssertTrue(failure.message.contains("hpke-pq") && failure.message.contains("FIPS 203"), failure.message)
+        }
+        XCTAssertEqual(try facts.ehbpPublicKey(sealsMLKEM768X25519: false), Data(hexString: VerificationReport.stubHPKEKey),
+                       "Without MLKEM768-X25519 the hpke-pq key isn't used, so it isn't checked.")
+
+        guard HPKEKeyFormat.platformSupportsMLKEM768X25519 else {
+            return
+        }
+        let (network, connection) = try connection("hpke-pq-bad-mlkem", transportMode: .ehbp, baseURL: URL(string: server.baseURL)!)
+        do {
+            _ = try await connection.data(for: post())
+            XCTFail("an hpke-pq key that fails the ML-KEM check must not be sealed to")
+        } catch TinfoilError.attestationError(let failure) {
+            XCTAssertTrue(failure.message.contains("FIPS 203"), failure.message)
+        }
+        XCTAssertFalse(network.urls.isEmpty, "The enclave was verified.")
+        XCTAssertTrue(server.requestStore.requests.isEmpty, "Nothing is sent, to either key.")
+    }
+
+    func testBothItemsVerifyUnderEitherTransport() async throws {
+        for transportMode in [TransportMode.tls, .ehbp] {
+            let (_, connection) = try connection("hpke-pq", transportMode: transportMode)
+            let verified = try await connection.ensureUsable()
+            XCTAssertEqual(verified.verifiedFacts?.hpkePQPublicKey, VerificationReport.stubHybridHPKEKey)
+            XCTAssertEqual(verified.verifiedFacts?.cryptoMaterial.map(\.id), ["tls", "hpke", "hpke-pq"])
         }
     }
 
@@ -235,15 +383,15 @@ final class HybridHPKETests: XCTestCase {
         ]
         for (format, data) in rejected {
             let facts = VerifiedFacts.stub(hpkePublicKey: data, hpkePublicKeyFormat: format)
-            XCTAssertThrowsError(try facts.checkHPKEItem(), "\(data.count / 2) bytes in \(format)") { error in
+            XCTAssertThrowsError(try facts.checkHPKEItems(), "\(data.count / 2) bytes in \(format)") { error in
                 guard case TinfoilError.attestationError = error else {
                     return XCTFail("expected an attestation error, got \(error)")
                 }
             }
         }
-        XCTAssertNoThrow(try VerifiedFacts.stub(hpkePublicKey: VerificationReport.stubHPKEKey).checkHPKEItem())
-        XCTAssertNoThrow(try VerifiedFacts.stub(hpkePublicKey: VerificationReport.stubHybridHPKEKey).checkHPKEItem())
-        XCTAssertNoThrow(try VerifiedFacts.stub(hpkePublicKey: "").checkHPKEItem(), "A TLS-only enclave endorses no HPKE key.")
+        XCTAssertNoThrow(try VerifiedFacts.stub(hpkePublicKey: VerificationReport.stubHPKEKey).checkHPKEItems())
+        XCTAssertNoThrow(try VerifiedFacts.stub(hpkePublicKey: VerificationReport.stubHybridHPKEKey).checkHPKEItems())
+        XCTAssertThrowsError(try VerifiedFacts.stub(hpkePublicKey: "").checkHPKEItems(), "Every document must carry an hpke item.")
     }
 
     func testTheMLKEMCheckRejectsACoefficientNotBelowQ() throws {

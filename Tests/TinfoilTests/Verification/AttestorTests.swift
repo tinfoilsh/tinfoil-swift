@@ -334,8 +334,8 @@ final class AttestorTests: XCTestCase {
         XCTAssertEqual(calls.values, [[]], "An oversized document ends discovery rather than being rejected as a candidate.")
     }
 
-    /// Under EHBP, a router whose verified facts endorse no HPKE key can't
-    /// carry requests, so discovery rejects it as it rejects any other.
+    /// A router whose verified facts endorse no HPKE key is rejected, under
+    /// EHBP and pinned TLS alike, as discovery rejects any other.
     func testACandidateWithoutTheTransportsKeyIsExcluded() async throws {
         let network = FakeNetwork { url, _ in
             FakeNetwork.document(url.host == "router-a.example" ? "tls-only" : "ok", for: url)
@@ -355,7 +355,7 @@ final class AttestorTests: XCTestCase {
 
         let pinned = try await attestor(FakeVerifier(), network, fetchRouterAttestation: endpoint.fetcher)
             .discoverRouter(requiresHPKEKey: false)
-        XCTAssertEqual(pinned?.host, "router-a.example", "Pinned TLS doesn't need the HPKE key.")
+        XCTAssertEqual(pinned?.host, "router-b.example", "A document without an hpke item is rejected under pinned TLS too.")
     }
 
     func testDiscoveryFallsBackAtTheDeadline() async throws {

@@ -117,9 +117,14 @@ public struct MeasuredFacts: Sendable, Equatable {
     /// The lowercase hex SHA-256 of the TLS key's DER `SubjectPublicKeyInfo`
     /// that the document endorses, or empty if it endorses none. Unverified.
     public let tlsPublicKeyFingerprint: String
-    /// The lowercase hex SHA-256 of the HPKE key that the document endorses,
-    /// or empty if it endorses none. Unverified, and never the key itself.
+    /// The lowercase hex SHA-256 of the HPKE key that the document endorses
+    /// as its `hpke` item, or empty if it endorses none. Unverified, and
+    /// never the key itself.
     public let hpkePublicKeyFingerprint: String
+    /// The lowercase hex SHA-256 of the MLKEM768-X25519 key that the
+    /// document endorses as its `hpke-pq` item, or empty if it endorses
+    /// none. Unverified, and never the key itself.
+    public let hpkePQPublicKeyFingerprint: String
 }
 
 /// The authenticated hardware evidence of a CPU. The JSON form writes its
@@ -363,11 +368,13 @@ extension VerificationReport {
         let cpuMeasurement: MeasurementPayload?
         let tlsPublicKeyFP: String?
         let hpkePublicKeyFP: String?
+        let hpkePQPublicKeyFP: String?
 
         private enum CodingKeys: String, CodingKey {
             case cpuMeasurement = "cpu_measurement"
             case tlsPublicKeyFP = "tls_public_key_fp"
             case hpkePublicKeyFP = "hpke_public_key_fp"
+            case hpkePQPublicKeyFP = "hpke_pq_public_key_fp"
         }
 
         func facts() throws -> MeasuredFacts {
@@ -376,7 +383,8 @@ extension VerificationReport {
                     CPUEvidence(measurement: try $0.measurement(of: "partial_facts.measured.cpu_measurement"))
                 },
                 tlsPublicKeyFingerprint: tlsPublicKeyFP ?? "",
-                hpkePublicKeyFingerprint: hpkePublicKeyFP ?? ""
+                hpkePublicKeyFingerprint: hpkePublicKeyFP ?? "",
+                hpkePQPublicKeyFingerprint: hpkePQPublicKeyFP ?? ""
             )
         }
     }
@@ -407,13 +415,13 @@ extension VerificationReport {
         func facts() throws -> VerifiedFacts {
             let material = cryptoMaterial.map { VerifiedFacts.CryptoMaterial(id: $0.id, format: $0.format, data: $0.data) }
             // The channel keys are crypto material items, found by id and
-            // format; a TLS-only enclave endorses no HPKE key. The HPKE key
-            // is in either HPKE format, and the attestor rejects an hpke
-            // item in any other.
+            // format. The hpke key is in either HPKE format and the hpke-pq
+            // key in the MLKEM768-X25519 format; the attestor rejects
+            // facts without an hpke item, and either item in another format.
             func data(id: String, format: String) -> String {
                 material.first { $0.id == id && $0.format == format }?.data ?? ""
             }
-            let hpke = material.first { $0.id == "hpke" && HPKEKeyFormat.keySize(of: $0.format) != nil }
+            let hpke = material.first { $0.id == VerifiedFacts.hpkeItemID && HPKEKeyFormat.keySize(of: $0.format) != nil }
             return VerifiedFacts(
                 configRepo: configRepo,
                 codeDigest: codeDigest,
@@ -426,6 +434,7 @@ extension VerificationReport {
                 tlsPublicKeyFingerprint: data(id: "tls", format: VerifiedFacts.CryptoMaterial.tlsFormat),
                 hpkePublicKey: hpke?.data ?? "",
                 hpkePublicKeyFormat: hpke?.format ?? "",
+                hpkePQPublicKey: data(id: VerifiedFacts.hpkePQItemID, format: VerifiedFacts.CryptoMaterial.mlkem768X25519HPKEFormat),
                 cryptoMaterial: material,
                 freshnessExpiresAt: try parseDate(freshnessExpiresAt, field: "verified_facts.freshness_expires_at")
             )
