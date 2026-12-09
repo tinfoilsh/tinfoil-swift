@@ -279,9 +279,11 @@ extension MeasuredFacts: Encodable {
         case cpuMeasurement = "cpu_measurement"
         case tlsPublicKeyFingerprint = "tls_public_key_fp"
         case hpkePublicKeyFingerprint = "hpke_public_key_fp"
+        case hpkePQPublicKeyFingerprint = "hpke_pq_public_key_fp"
     }
 
-    /// Writes `{"cpu_measurement", "tls_public_key_fp", "hpke_public_key_fp"}`,
+    /// Writes `{"cpu_measurement", "tls_public_key_fp", "hpke_public_key_fp",
+    /// "hpke_pq_public_key_fp"}`,
     /// each omitted when it is absent, so that facts with none of them write
     /// `{}`. The fingerprints are unverified.
     public func encode(to encoder: Encoder) throws {
@@ -289,6 +291,7 @@ extension MeasuredFacts: Encodable {
         try container.encodeIfPresent(cpu?.measurement, forKey: .cpuMeasurement)
         try container.encodeIfNotEmpty(tlsPublicKeyFingerprint, forKey: .tlsPublicKeyFingerprint)
         try container.encodeIfNotEmpty(hpkePublicKeyFingerprint, forKey: .hpkePublicKeyFingerprint)
+        try container.encodeIfNotEmpty(hpkePQPublicKeyFingerprint, forKey: .hpkePQPublicKeyFingerprint)
     }
 }
 

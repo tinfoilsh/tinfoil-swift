@@ -27,11 +27,17 @@ extension EHBPVerifiedEndpoint {
     /// The endpoint that a verification of the enclave at enclaveURL
     /// endorses: the HPKE key of its verified facts, until their freshness
     /// deadline.
-    init(enclaveURL: String, verification: VerificationReport) throws {
+    /// - Parameter sealsMLKEM768X25519: Whether this platform can seal to an
+    ///   MLKEM768-X25519 key, which decides whether an `hpke-pq` key is used
+    init(
+        enclaveURL: String,
+        verification: VerificationReport,
+        sealsMLKEM768X25519: Bool = HPKEKeyFormat.platformSupportsMLKEM768X25519
+    ) throws {
         let facts = try verification.passedFacts()
         self.init(
             enclaveURL: enclaveURL,
-            publicKey: try facts.ehbpPublicKey(),
+            publicKey: try facts.ehbpPublicKey(sealsMLKEM768X25519: sealsMLKEM768X25519),
             expiresAt: facts.freshnessExpiresAt,
             verification: verification
         )

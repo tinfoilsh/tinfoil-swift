@@ -157,7 +157,7 @@ public struct VerifiedFacts: Sendable, Equatable {
 
     /// A key that the enclave endorses, bound into its hardware evidence
     public struct CryptoMaterial: Sendable, Equatable, Encodable {
-        /// The item's name in the document, such as "tls" or "hpke"
+        /// The item's name in the document, such as "tls", "hpke" or "hpke-pq"
         public let id: String
         /// A URI naming what the item is and how `data` encodes it, such as
         /// `https://tinfoil.sh/key/spki-fp-sha256/v1` for a TLS key
@@ -174,7 +174,8 @@ public struct VerifiedFacts: Sendable, Equatable {
         /// which EHBP seals to with DHKEM(X25519, HKDF-SHA256), `kem_id`
         /// 0x0020
         public static let x25519HPKEFormat = "https://tinfoil.sh/key/x25519-hpke/v1"
-        /// An HPKE format of the item with id "hpke": a 1216-byte
+        /// An HPKE format of the item with id "hpke", and the only format of
+        /// the item with id "hpke-pq": a 1216-byte
         /// MLKEM768-X25519 (X-Wing) key, the 1184-byte ML-KEM-768
         /// encapsulation key followed by the 32-byte X25519 key, which EHBP
         /// seals to with MLKEM768-X25519, `kem_id` 0x647a. Sealing to it
@@ -209,15 +210,26 @@ public struct VerifiedFacts: Sendable, Equatable {
     public let tlsPublicKeyFingerprint: String
     /// HPKE key that EHBP seals request bodies to, lowercase hex: the data of
     /// the `cryptoMaterial` item with id "hpke", in the format that
-    /// `hpkePublicKeyFormat` names. Empty for an enclave that endorses only a
-    /// TLS key. The JSON form has it only in `crypto_material`.
+    /// `hpkePublicKeyFormat` names, or empty when the document has no
+    /// `hpke` item, as for an enclave that endorses only a TLS key, even if
+    /// it has an `hpke-pq` item. EHBP can't reach such an enclave. On a
+    /// platform that can seal to MLKEM768-X25519, EHBP prefers
+    /// `hpkePQPublicKey` when there is one.
+    /// The JSON form has it only in `crypto_material`.
     public let hpkePublicKey: String
     /// The format of `hpkePublicKey`, which names the KEM that EHBP seals
     /// to: `CryptoMaterial.x25519HPKEFormat` or
-    /// `CryptoMaterial.mlkem768X25519HPKEFormat`. Empty when
-    /// `hpkePublicKey` is.
+    /// `CryptoMaterial.mlkem768X25519HPKEFormat`, or empty when
+    /// `hpkePublicKey` is
     public let hpkePublicKeyFormat: String
-    /// Every endorsed key, including the two that are lifted out above, in
+    /// Post-quantum HPKE key, lowercase hex: the data of the
+    /// `cryptoMaterial` item with id "hpke-pq", which is always in the
+    /// `CryptoMaterial.mlkem768X25519HPKEFormat` format. Empty for an
+    /// enclave that endorses none. Where the platform can seal to
+    /// MLKEM768-X25519, EHBP seals to this key in place of `hpkePublicKey`.
+    /// The JSON form has it only in `crypto_material`.
+    public let hpkePQPublicKey: String
+    /// Every endorsed key, including the ones that are lifted out above, in
     /// the document's order
     public let cryptoMaterial: [CryptoMaterial]
     /// No new request may be authorized at or after this instant

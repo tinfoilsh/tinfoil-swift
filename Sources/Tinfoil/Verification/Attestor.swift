@@ -206,9 +206,9 @@ struct Attestor: Sendable {
     /// The check sees only the verified facts, never a report.
     private func accepted(_ report: VerificationReport, host: String) throws -> VerificationReport {
         let facts = try report.passedFacts()
-        // An hpke item that no platform could seal to fails under either
-        // transport, before the caller's check sees it.
-        try facts.checkHPKEItem()
+        // HPKE key items that no platform could seal to fail under either
+        // transport, before the caller's check sees them.
+        try facts.checkHPKEItems()
         guard let verificationCheck else {
             return report
         }

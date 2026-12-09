@@ -189,6 +189,7 @@ final class ReportJSONTests: XCTestCase {
             tlsPublicKeyFingerprint: String(repeating: "ab", count: 32),
             hpkePublicKey: String(repeating: "11", count: 32),
             hpkePublicKeyFormat: VerifiedFacts.CryptoMaterial.x25519HPKEFormat,
+            hpkePQPublicKey: "",
             cryptoMaterial: [
                 .init(id: "tls", format: VerifiedFacts.CryptoMaterial.tlsFormat, data: String(repeating: "ab", count: 32)),
                 .init(id: "hpke", format: VerifiedFacts.CryptoMaterial.x25519HPKEFormat, data: String(repeating: "11", count: 32)),
@@ -256,9 +257,14 @@ final class ReportJSONTests: XCTestCase {
         let envelope = try XCTUnwrap(VerificationReport.rejection(layer: .envelope, message: "envelope: bad nonce").verificationError?.report)
         XCTAssertEqual(try json(envelope)["partial_facts"] as? [String: String], [:], "A failed report keeps its empty partial facts.")
         XCTAssertEqual(
-            try json(MeasuredFacts(cpu: nil, tlsPublicKeyFingerprint: "", hpkePublicKeyFingerprint: "")) as? [String: String],
+            try json(MeasuredFacts(cpu: nil, tlsPublicKeyFingerprint: "", hpkePublicKeyFingerprint: "", hpkePQPublicKeyFingerprint: "")) as? [String: String],
             [:],
             "Measured facts without a key stay as {}."
+        )
+        XCTAssertEqual(
+            try json(MeasuredFacts(cpu: nil, tlsPublicKeyFingerprint: "aa", hpkePublicKeyFingerprint: "bb", hpkePQPublicKeyFingerprint: "cc")) as? [String: String],
+            ["tls_public_key_fp": "aa", "hpke_public_key_fp": "bb", "hpke_pq_public_key_fp": "cc"],
+            "The hpke-pq key's fingerprint sits next to the hpke key's."
         )
     }
 

@@ -170,22 +170,32 @@ verifications fail with a configuration error. `OpenAIClient` takes a
 `timeoutInterval`, 60 seconds by default, for how long a request may wait for
 the next bytes of its response.
 
-### HPKE key formats (after 0.9.0-rc.8)
+### HPKE keys (after 0.9.0-rc.8)
 
 An enclave's `hpke` key may now be an MLKEM768-X25519 (X-Wing) key as well as
 an X25519 key. `VerifiedFacts.hpkePublicKey` holds either, and the new
 `hpkePublicKeyFormat` names its format, which names the KEM that EHBP seals
-to: `VerifiedFacts.CryptoMaterial.x25519HPKEFormat` or
-`mlkem768X25519HPKEFormat`. Code that decoded `hpkePublicKey` as a 32-byte
-X25519 key should check the format first. An `hpke` item in any other format
-now fails verification with `.attestationError` under either transport.
+to when it seals to the `hpke` key: `VerifiedFacts.CryptoMaterial.x25519HPKEFormat`
+or `mlkem768X25519HPKEFormat`. Code that decoded `hpkePublicKey` as a 32-byte
+X25519 key should check the format first. An enclave may also endorse an
+MLKEM768-X25519 key as an optional `hpke-pq` item, which the new
+`VerifiedFacts.hpkePQPublicKey` holds and which EHBP prefers where the system
+can use it; a failed report's `MeasuredFacts.hpkePQPublicKeyFingerprint`
+(`hpke_pq_public_key_fp`) is its fingerprint.
+
+An `hpke` item in any format but the two above, or an `hpke-pq` item in any
+format but MLKEM768-X25519, now fails verification with `.attestationError`
+under either transport. EHBP still needs an `hpke` item: a document without
+one fails EHBP verification even when it has an `hpke-pq` item, and verifies
+for `.tls` as before.
 
 EHBP can seal to a hybrid key only from iOS, iPadOS, macOS, tvOS, watchOS and
 visionOS 26, where CryptoKit implements MLKEM768-X25519. On iOS 17 to 18 and
-macOS 14 to 15, an enclave with a hybrid key still verifies and the `.tls`
-transport works, but an EHBP request to it, including every gateway request,
-fails with `.configurationError` before anything is sent, and the enclave
-isn't verified again.
+macOS 14 to 15, EHBP ignores an `hpke-pq` key and seals to an X25519 `hpke`
+key. An enclave whose `hpke` key is itself hybrid still verifies there and the
+`.tls` transport works, but an EHBP request to it, including every gateway
+request, fails with `.configurationError` before anything is sent, and the
+enclave isn't verified again.
 
 ### Client configuration (after 0.9.0-rc.6)
 
