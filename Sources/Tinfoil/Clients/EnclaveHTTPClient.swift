@@ -245,6 +245,11 @@ public final class EnclaveHTTPClient: Sendable {
     /// call: a request cancelled before the retry is not sent again and fails
     /// with `CancellationError`.
     ///
+    /// Under EHBP, a response that fails EHBP's authentication, such as one
+    /// whose body doesn't decrypt or whose response nonce is invalid, fails
+    /// with `TinfoilError.attestationError`, and one whose body ends early,
+    /// with `TinfoilError.networkError`. Neither is retried.
+    ///
     /// The request's `timeoutInterval` is how long it may go without
     /// receiving data before failing with `URLError(.timedOut)`; raise it for
     /// an endpoint that works a long time before it replies. It is 60 seconds
@@ -273,9 +278,12 @@ public final class EnclaveHTTPClient: Sendable {
     /// chunk.
     ///
     /// A sealed response with a status below 400 is returned only once the
-    /// first chunk of its body has authenticated. A first chunk that fails to
-    /// authenticate, or a body that ends or fails before it, makes this call
-    /// throw EHBP's error; a failure in a later chunk is thrown by `body`.
+    /// first chunk of its body has authenticated. A response that fails EHBP's
+    /// authentication, such as one whose first chunk doesn't decrypt or whose
+    /// response nonce is invalid, makes this call throw
+    /// `TinfoilError.attestationError`, and a body that ends before its first
+    /// chunk, `TinfoilError.networkError`. Neither is retried. A failure in a
+    /// later chunk is thrown by `body`, classified in the same way.
     public func recoverableBytes(for request: URLRequest) async throws -> RecoverableResponse {
         try await connection.recoverableBytes(for: request)
     }

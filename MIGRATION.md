@@ -124,7 +124,10 @@ Sending a request can also throw other errors: `URLError` for a transport
 failure over pinned TLS other than a failed TLS handshake, which is a
 `.networkError` whose `urlError` is the `URLError`, `EHBPError` from the EHBP layer (for example a key
 that the enclave still rejects after a refresh), `CancellationError` when the
-task is cancelled, and the OpenAI SDK's own errors for an API failure.
+task is cancelled, and the OpenAI SDK's own errors for an API failure. An EHBP
+response that fails EHBP's authentication, such as one whose body doesn't
+decrypt or whose response nonce is missing or invalid, is an
+`.attestationError`, and one whose body ends early is a `.networkError`.
 
 A router or gateway client's initializer, and `OpenAIClient(apiKey:)`, throw
 `SecureRandomError`, outside `TinfoilError`'s cases, when the system random

@@ -11,10 +11,11 @@ public enum TinfoilError: Error, Equatable {
     /// enclave. Retrying will not help.
     case configurationError(Configuration)
     /// A request failed on the network: the attestation material couldn't be
-    /// fetched, or a response wasn't HTTP.
+    /// fetched, a response wasn't HTTP, or an EHBP response's body ended early.
     case networkError(Network)
     /// The enclave's evidence, the policy or the channel binding was rejected,
-    /// including by a `verificationCheck` callback.
+    /// including by a `verificationCheck` callback, or an EHBP response failed
+    /// EHBP's authentication.
     case attestationError(Attestation)
 
     /// Details of a configuration error
@@ -42,10 +43,11 @@ public enum TinfoilError: Error, Equatable {
         /// failed and the facts that the steps before it established. It is
         /// nil for every other attestation error, whose message alone says
         /// what failed: expired verified facts, a rejection by a
-        /// `verificationCheck`, a channel-binding failure, or a rejection
-        /// that the verifier reported without a report, whose message leads
-        /// with the layer, as in "quote: <detail>". It is diagnostic: choose
-        /// what to do from the category, not from the report.
+        /// `verificationCheck`, a channel-binding failure, an EHBP response
+        /// that failed EHBP's authentication, or a rejection that the
+        /// verifier reported without a report, whose message leads with the
+        /// layer, as in "quote: <detail>". It is diagnostic: choose what to
+        /// do from the category, not from the report.
         public let verificationError: VerificationError?
     }
 

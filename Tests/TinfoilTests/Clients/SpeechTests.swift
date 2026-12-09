@@ -106,7 +106,8 @@ final class SpeechTests: XCTestCase {
             }
             XCTFail("Expected authentication failure")
         } catch {
-            guard (error as? EHBPError)?.code == .aeadDecryptFailed else {
+            guard case .attestationError(let details)? = error as? TinfoilError,
+                  details.message.contains(EHBPErrorCode.aeadDecryptFailed.rawValue) else {
                 return XCTFail("Expected authentication failure, got \(error)")
             }
         }
@@ -123,10 +124,11 @@ final class SpeechTests: XCTestCase {
             }
             XCTFail("Expected a missing encryption header error")
         } catch {
-            guard let ehbpError = error as? EHBPError, ehbpError.code == .missingResponseNonce else {
+            guard case .attestationError(let details)? = error as? TinfoilError,
+                  details.message.contains(EHBPErrorCode.missingResponseNonce.rawValue) else {
                 return XCTFail("Expected a missing response nonce error, got \(error)")
             }
-            XCTAssertTrue(ehbpError.detail.contains(EHBPProtocol.responseNonceHeader))
+            XCTAssertTrue(details.message.contains(EHBPProtocol.responseNonceHeader))
         }
     }
 
