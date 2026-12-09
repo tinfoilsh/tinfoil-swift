@@ -5,7 +5,10 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Pins a gateway model to `tinfoilsh/name[@tag][@sha256:digest]`.
+/// Pins a gateway model to `tinfoilsh/name[@tag][@sha256:digest]`. The
+/// model's replicas are verified against that GitHub repository alone: a
+/// replica that attests through a config registry project of the same name
+/// doesn't satisfy the pin, since the two namespaces have unrelated owners.
 ///
 /// Experimental: the gateway route is new, and this API may change or be
 /// removed in a later release.

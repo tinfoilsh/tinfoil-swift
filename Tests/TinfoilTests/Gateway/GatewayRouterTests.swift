@@ -367,8 +367,8 @@ final class GatewayRouterTests: XCTestCase {
         let pinned = try policy.resolve("pinned", in: catalog)
         XCTAssertEqual(
             GatewayCatalog.pin(pinned.replica.reference),
-            Pin(repo: "tinfoilsh/pinned", project: "tinfoilsh/pinned"),
-            "A pin takes precedence over the catalog's project."
+            Pin(repo: "tinfoilsh/pinned"),
+            "A pin takes precedence over the catalog's project, and names the repository alone."
         )
         XCTAssertNoThrow(try policy.attestor(for: pinned.replica).checkPinVerifiability(Pin(repo: refused)))
 

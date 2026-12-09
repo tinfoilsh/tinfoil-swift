@@ -68,13 +68,16 @@ enum GatewayCatalog {
     /// framework that can't build a default verifier trusts no entry.
     static let referenceSyntax: GoAttestationVerifier? = try? GoAttestationVerifier()
 
-    /// The pin a replica running reference is verified against
+    /// The pin that a replica running reference is verified against: a
+    /// `tinfoil-inference/` project for a model without a pin, and otherwise
+    /// the pinned repository alone. A repository pin is never widened to the
+    /// config registry project of the same name, since the two namespaces
+    /// have unrelated owners.
     static func pin(_ reference: String) -> Pin {
         if reference.hasPrefix(trustedProjectNamespace) {
             return Pin(project: reference)
         }
-        // Tinfoil owns model names in both namespaces.
-        return Pin(repo: reference, project: reference)
+        return Pin(repo: reference)
     }
 
     /// Whether reference is a name of owner's, without a tag or digest
