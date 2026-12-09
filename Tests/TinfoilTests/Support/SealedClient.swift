@@ -27,7 +27,7 @@ final class SealedClient: OpenAICompatibleClient, Sendable {
         let verifiedState = EHBPVerifiedState(
             endpoint: EHBPVerifiedEndpoint(
                 enclaveURL: enclaveURL,
-                publicKey: try EHBPVerifiedEndpoint.publicKey(hex: hpkePublicKeyHex),
+                publicKey: try VerifiedFacts.stub(hpkePublicKey: hpkePublicKeyHex ?? "").ehbpPublicKey(),
                 expiresAt: expiresAt
             ),
             refresh: refreshEndpoint

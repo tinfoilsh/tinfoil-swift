@@ -123,7 +123,7 @@ actor EnclaveHandle {
                     // A document without the key that the transport binds to
                     // can't carry requests, so the attempt fails.
                     if self.requiresHPKEKey {
-                        _ = try EHBPVerifiedEndpoint.publicKey(hex: report.passedFacts().hpkePublicKey)
+                        _ = try report.passedFacts().ehbpPublicKey()
                     }
                     outcome = .success(report)
                 } catch {

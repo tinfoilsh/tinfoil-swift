@@ -62,6 +62,12 @@ final class FakeVerifier: AttestationVerifier, @unchecked Sendable {
             return .stub(repo: repo, expiresAt: now().addingTimeInterval(3600))
         case "tls-only":
             return .stub(repo: repo, expiresAt: now().addingTimeInterval(3600), hpkePublicKey: "")
+        case "hpke-hybrid":
+            return .stub(repo: repo, expiresAt: now().addingTimeInterval(3600), hpkePublicKey: VerificationReport.stubHybridHPKEKey)
+        case "hpke-bad-mlkem":
+            return .stub(repo: repo, expiresAt: now().addingTimeInterval(3600), hpkePublicKey: VerificationReport.stubInvalidHybridHPKEKey)
+        case "hpke-unknown":
+            return .stub(repo: repo, expiresAt: now().addingTimeInterval(3600), hpkePublicKeyFormat: VerificationReport.unknownHPKEFormat)
         case "config":
             throw TinfoilError.configuration("bad repo")
         default:
@@ -182,19 +188,28 @@ final class FakeRouterEndpoint: @unchecked Sendable {
 extension VerificationReport {
     /// A 32-byte key, so a stub verification can configure EHBP.
     static let stubHPKEKey = String(repeating: "42", count: 32)
+    /// A 1216-byte MLKEM768-X25519 key whose ML-KEM-768 coefficients are all
+    /// zero, so it passes the FIPS 203 encapsulation key check
+    static let stubHybridHPKEKey = String(repeating: "00", count: 1184) + String(repeating: "42", count: 32)
+    /// A 1216-byte MLKEM768-X25519 key whose first ML-KEM-768 coefficient,
+    /// 0xfff, is not below q = 3329
+    static let stubInvalidHybridHPKEKey = "ffff" + String(repeating: "00", count: 1182) + String(repeating: "42", count: 32)
+    /// A key format that no SDK knows
+    static let unknownHPKEFormat = "https://tinfoil.sh/key/unknown-hpke/v1"
 
     /// The report of a verification against repo, which records the
     /// repository without its tag or digest pins, as the verifier does.
     static func stub(
         repo: String = TinfoilConstants.defaultGithubRepo,
         expiresAt: Date = Date().addingTimeInterval(3600),
-        hpkePublicKey: String = stubHPKEKey
+        hpkePublicKey: String = stubHPKEKey,
+        hpkePublicKeyFormat: String? = nil
     ) -> VerificationReport {
         VerificationReport(
             steps: ["envelope", "provenance", "quote", "policy"].map {
                 Step(layer: VerificationLayer(rawValue: $0), status: .passed, message: "")
             },
-            verifiedFacts: .stub(repo: repo, expiresAt: expiresAt, hpkePublicKey: hpkePublicKey),
+            verifiedFacts: .stub(repo: repo, expiresAt: expiresAt, hpkePublicKey: hpkePublicKey, hpkePublicKeyFormat: hpkePublicKeyFormat),
             partialFacts: nil,
             metadata: VerificationMetadata(
                 verifier: SoftwareIdentity(name: TinfoilConstants.sdkName, version: TinfoilConstants.sdkVersion),
@@ -233,13 +248,19 @@ extension VerificationReport {
 }
 
 extension VerifiedFacts {
-    /// Verified facts against repo, as `VerificationReport.stub` holds them
+    /// Verified facts against repo, as `VerificationReport.stub` holds them.
+    /// The `hpke` item is in hpkePublicKeyFormat, by default the HPKE format
+    /// of the key's size.
     static func stub(
         repo: String = TinfoilConstants.defaultGithubRepo,
         expiresAt: Date = Date().addingTimeInterval(3600),
-        hpkePublicKey: String = VerificationReport.stubHPKEKey
+        hpkePublicKey: String = VerificationReport.stubHPKEKey,
+        hpkePublicKeyFormat: String? = nil
     ) -> VerifiedFacts {
-        VerifiedFacts(
+        let format = hpkePublicKeyFormat ?? (hpkePublicKey.count == 2 * 1216
+            ? CryptoMaterial.mlkem768X25519HPKEFormat
+            : CryptoMaterial.x25519HPKEFormat)
+        return VerifiedFacts(
             configRepo: String(repo.prefix { $0 != "@" }),
             codeDigest: "abc123",
             codeTag: "",
@@ -249,10 +270,11 @@ extension VerifiedFacts {
             runtime: nil,
             platform: nil,
             tlsPublicKeyFingerprint: "deadbeef",
-            hpkePublicKey: hpkePublicKey,
+            hpkePublicKey: HPKEKeyFormat.keySize(of: format) == nil ? "" : hpkePublicKey,
+            hpkePublicKeyFormat: hpkePublicKey.isEmpty || HPKEKeyFormat.keySize(of: format) == nil ? "" : format,
             cryptoMaterial: [
                 .init(id: "tls", format: "https://tinfoil.sh/key/spki-fp-sha256/v1", data: "deadbeef"),
-            ] + (hpkePublicKey.isEmpty ? [] : [.init(id: "hpke", format: "https://tinfoil.sh/key/x25519-hpke/v1", data: hpkePublicKey)]),
+            ] + (hpkePublicKey.isEmpty ? [] : [.init(id: "hpke", format: format, data: hpkePublicKey)]),
             freshnessExpiresAt: expiresAt
         )
     }

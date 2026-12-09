@@ -407,10 +407,13 @@ extension VerificationReport {
         func facts() throws -> VerifiedFacts {
             let material = cryptoMaterial.map { VerifiedFacts.CryptoMaterial(id: $0.id, format: $0.format, data: $0.data) }
             // The channel keys are crypto material items, found by id and
-            // format; a TLS-only enclave endorses no HPKE key.
+            // format; a TLS-only enclave endorses no HPKE key. The HPKE key
+            // is in either HPKE format, and the attestor rejects an hpke
+            // item in any other.
             func data(id: String, format: String) -> String {
                 material.first { $0.id == id && $0.format == format }?.data ?? ""
             }
+            let hpke = material.first { $0.id == "hpke" && HPKEKeyFormat.keySize(of: $0.format) != nil }
             return VerifiedFacts(
                 configRepo: configRepo,
                 codeDigest: codeDigest,
@@ -421,7 +424,8 @@ extension VerificationReport {
                 runtime: try runtime?.verification(of: "verified_facts.runtime"),
                 platform: try platform?.verification(of: "verified_facts.platform"),
                 tlsPublicKeyFingerprint: data(id: "tls", format: VerifiedFacts.CryptoMaterial.tlsFormat),
-                hpkePublicKey: data(id: "hpke", format: VerifiedFacts.CryptoMaterial.hpkeFormat),
+                hpkePublicKey: hpke?.data ?? "",
+                hpkePublicKeyFormat: hpke?.format ?? "",
                 cryptoMaterial: material,
                 freshnessExpiresAt: try parseDate(freshnessExpiresAt, field: "verified_facts.freshness_expires_at")
             )
