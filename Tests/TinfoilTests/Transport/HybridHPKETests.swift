@@ -328,6 +328,52 @@ final class HybridHPKETests: XCTestCase {
         }
     }
 
+    /// A response to a request that is sealed to the hpke-pq key and that
+    /// fails EHBP's authentication is an attestation error on every path, as
+    /// one sealed to the hpke key is. It is neither replayed nor verified
+    /// again, and nothing is sealed to the hpke key.
+    func testAForgedResponseToAnHPKEPQSealedRequestIsAnAttestationError() async throws {
+        guard #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) else {
+            throw XCTSkip("MLKEM768-X25519 needs macOS or iOS 26")
+        }
+        let attested = try XWingMLKEM768X25519.PrivateKey()
+        serveDiscoveryAnd { request in
+            guard let enc = request.headers[EHBPProtocol.encapsulatedKeyHeader].flatMap(Data.init(hexString:)),
+                  let secret = try? Self.hybridSecret(attested, enc: enc),
+                  var body = try? self.sealedResponse(Data("{}".utf8), exportedSecret: secret, requestEnc: enc) else {
+                return .init(statusCode: 200, contentType: "application/json", body: Data("{}".utf8), includeNonce: false)
+            }
+            body[body.index(before: body.endIndex)] ^= 0x01
+            return .init(statusCode: 200, contentType: "application/json", body: body, includeNonce: true)
+        }
+        let report = VerificationReport.stub(
+            hpkePublicKey: VerificationReport.stubHPKEKey,
+            hpkePQPublicKey: attested.publicKey.rawRepresentation.hexString
+        )
+        let paths: [(String, (EHBPURLSession) async throws -> Void)] = [
+            ("data(for:)", { session in _ = try await session.data(for: self.post(), delegate: nil) }),
+            ("recoverableBytes(for:)", { session in _ = try await session.recoverableBytes(for: self.post()) }),
+        ]
+        for (path, send) in paths {
+            server.requestStore.clear()
+            let refreshes = AsyncRefreshCounter()
+            do {
+                try await send(try session(for: report, refreshes: refreshes))
+                XCTFail("\(path): a forged response should fail")
+            } catch TinfoilError.attestationError(let failure) {
+                XCTAssertTrue(failure.message.contains("AEAD_DECRYPT_FAILED"), "\(path): \(failure.message)")
+            } catch {
+                XCTFail("\(path): expected an attestation error, got \(error)")
+            }
+            let requests = server.requestStore.requests
+            XCTAssertEqual(requests.count, 1, "\(path): the request isn't replayed.")
+            XCTAssertEqual(try encapsulatedKey(of: requests.first).count, EHBPConstants.requestEncLengthMLKEM768X25519,
+                           "\(path): the request is sealed to the hpke-pq key.")
+            let refreshCount = await refreshes.value
+            XCTAssertEqual(refreshCount, 0, "\(path): the enclave isn't verified again.")
+        }
+    }
+
     func testBothItemsVerifyUnderEitherTransport() async throws {
         for transportMode in [TransportMode.tls, .ehbp] {
             let (_, connection) = try connection("hpke-pq", transportMode: transportMode)
