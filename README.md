@@ -139,7 +139,15 @@ Member names are snake_case, hex is lowercase and times are RFC 3339 in UTC. A f
 
 ### Gateway (experimental)
 
-`GatewayHTTPClient` sends each request through Tinfoil's inference gateway, sealed with EHBP to a verified replica of the model that the request names. It serves the models that are pinned to repositories with the `modelPins` option, whose replicas are verified against the pinned repository alone (a replica that attests through a config registry project of the same name doesn't satisfy the pin), and a model without a pin only from the `tinfoil-inference` config registry project that the gateway's catalog names for it; a request for any other model fails with a configuration error without contacting a replica. The gateway API may change in a later release.
+`GatewayHTTPClient` sends each request through Tinfoil's inference gateway, sealed with EHBP to a verified replica of the model that the request names. It serves the models that are pinned with the `modelPins` option, and a model without a pin only from the `tinfoil-inference` config registry project that the gateway's catalog names for it; a request for any other model fails with a configuration error without contacting a replica. The gateway API may change in a later release.
+
+```swift
+let gateway = try await GatewayHTTPClient(options: .init(
+    modelPins: ["model": ModelPin(project: "tinfoil-inference/model@v2")]
+))
+```
+
+A pin names a `tinfoil-inference/<name>[@revision][@sha256:digest]` config registry project, and the model's replicas are verified against that complete reference. The catalog must name the pin's project for the model: when it names none, the request fails with a configuration error, and when it names another project, with `TinfoilError.attestationError`, in both cases without contacting a replica. `ModelPin(repo:)`, which pins a model to a `tinfoilsh/` GitHub repository, is deprecated: repository pins match only v2 collateral, and Tinfoil's model enclaves attest through `tinfoil-inference/` projects. Neither kind of pin is satisfied by collateral for the other namespace, even under the same name.
 
 Its `url` option is the gateway's origin, `https://inference-gateway.tinfoil.sh/` by default, or the URL that the gateway is mounted under, as a proxy URL's path is: the catalog, the attestation relay and an `OpenAIClient`'s API path join under it.
 
