@@ -162,7 +162,7 @@ public struct VerifiedFacts: Sendable, Equatable {
         /// A URI naming what the item is and how `data` encodes it, such as
         /// `https://tinfoil.sh/key/spki-fp-sha256/v1` for a TLS key
         /// fingerprint, or `x25519HPKEFormat` or `mlkem768X25519HPKEFormat`
-        /// for an HPKE key; all three are lowercase hex
+        /// for an HPKE key. The `data` of all three is lowercase hex.
         public let format: String
         /// The item, encoded as `format` says
         public let data: String
