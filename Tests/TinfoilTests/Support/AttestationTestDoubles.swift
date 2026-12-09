@@ -57,6 +57,17 @@ final class FakeVerifier: AttestationVerifier, @unchecked Sendable {
         guard parts.count == 2, parts[1] == nonce.hexString else {
             throw TinfoilError.attestation("document is not bound to the nonce")
         }
+        // A document whose config is endorsed for one name, through the
+        // repository's collateral or the config registry's: like the real
+        // verifier, a pin accepts it only when it names that repository or
+        // project.
+        for (prefix, pinned) in [("repository=", pin.repo), ("registry=", pin.project)] where parts[0].hasPrefix(prefix) {
+            let name = String(parts[0].dropFirst(prefix.count))
+            guard pinned == name else {
+                throw VerificationReport.rejection(layer: .policy, message: "policy: no collateral for the pin")
+            }
+            return .stub(repo: name, expiresAt: now().addingTimeInterval(3600))
+        }
         switch parts[0] {
         case "ok":
             return .stub(repo: repo, expiresAt: now().addingTimeInterval(3600))
