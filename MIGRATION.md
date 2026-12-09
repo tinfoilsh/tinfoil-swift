@@ -175,8 +175,8 @@ the next bytes of its response.
 An enclave's `hpke` key may now be an MLKEM768-X25519 (X-Wing) key as well as
 an X25519 key. `VerifiedFacts.hpkePublicKey` holds either, and the new
 `hpkePublicKeyFormat` names its format, which names the KEM that EHBP seals
-to: `VerifiedFacts.CryptoMaterial.x25519HPKEFormat` or
-`mlkem768X25519HPKEFormat`. Code that decoded `hpkePublicKey` as a 32-byte
+to when it seals to the `hpke` key: `VerifiedFacts.CryptoMaterial.x25519HPKEFormat`
+or `mlkem768X25519HPKEFormat`. Code that decoded `hpkePublicKey` as a 32-byte
 X25519 key should check the format first. An enclave may also endorse an
 MLKEM768-X25519 key as an optional `hpke-pq` item, which the new
 `VerifiedFacts.hpkePQPublicKey` holds and which EHBP prefers where the system
