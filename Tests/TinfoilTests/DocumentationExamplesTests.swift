@@ -47,6 +47,11 @@ final class DocumentationExamplesTests: XCTestCase {
             fetchAttestation: .relay(origin),
             fetchRouterAttestation: .relay(origin)
         ))
+
+        let gateway = try await GatewayHTTPClient(options: .init(
+            modelPins: ["model": ModelPin(project: "tinfoil-inference/model@v2")]
+        ))
+        _ = gateway
     }
 
     private func migrationExamples(key: String) async throws {

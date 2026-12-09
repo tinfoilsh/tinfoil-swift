@@ -53,7 +53,10 @@ final class FakeVerifier: AttestationVerifier, @unchecked Sendable {
         _pins.append(pin)
         lock.unlock()
         let repo = pin.repo ?? pin.project ?? ""
-        let parts = String(decoding: document, as: UTF8.self).split(separator: ":").map(String.init)
+        // The verdict is everything before the last colon, so that it can
+        // name a reference with a digest.
+        let text = String(decoding: document, as: UTF8.self)
+        let parts = text.lastIndex(of: ":").map { [String(text[..<$0]), String(text[text.index(after: $0)...])] } ?? [text]
         guard parts.count == 2, parts[1] == nonce.hexString else {
             throw TinfoilError.attestation("document is not bound to the nonce")
         }

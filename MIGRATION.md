@@ -295,7 +295,7 @@ longer verified against the catalog's repository.
 | 0.9.0-rc.6 | now |
 |---|---|
 | `GatewayOptions(modelPins: pins, pinnedModelsOnly: true)` | `GatewayOptions(modelPins: pins)`; `pinnedModelsOnly` is gone |
-| `GatewayOptions()` with no pins, serving every model in the catalog | `GatewayOptions()` serves the models whose catalog entry names a bare `tinfoil-inference/<name>` project, without a tag, revision or digest; pin any other model to serve it: `GatewayOptions(modelPins: ["model": ModelPin(repo: "tinfoilsh/repo")])` |
+| `GatewayOptions()` with no pins, serving every model in the catalog | `GatewayOptions()` serves the models whose catalog entry names a bare `tinfoil-inference/<name>` project, without a tag, revision or digest; pin any other model to serve it: `GatewayOptions(modelPins: ["model": ModelPin(project: "tinfoil-inference/model@v2")])` |
 | `ReplicaVerification.pinnedModel` of `""` for an unpinned model | always the model's name |
 
 After 0.9.0, a pinned model's replicas are verified against the pinned
@@ -306,6 +306,30 @@ its body is sent, since the two namespaces have unrelated owners. Tinfoil's
 gateway lists its models under `tinfoil-inference/` projects, which models
 without a pin are verified against, so no working pin relied on the wider
 check.
+
+### Project pins (after 0.9.0)
+
+`ModelPin(project:policy:)` pins a model to a config registry project,
+`tinfoil-inference/<name>[@revision][@sha256:digest]`, whose complete
+reference the model's replicas are verified against. `ModelPin(repo:policy:)`
+and `ModelPin.repo` still work, with the behaviour above, but are deprecated:
+repository pins match only v2 collateral, Tinfoil's model enclaves attest
+through `tinfoil-inference/` projects, and repository pins will be removed
+along with v2 collateral. A project pin isn't satisfied by repository
+collateral of the same name either.
+
+| 0.9.0 | now |
+|---|---|
+| `ModelPin(repo: "tinfoilsh/model", policy: p)` | `ModelPin(project: "tinfoil-inference/model", policy: p)` |
+| `pin.repo` | `pin.project`, which is empty for a repository pin |
+
+A project pin needs a catalog entry that names the pin's bare project: when
+the entry names none, a request fails with
+`TinfoilError.configurationError`, and when it names another project, with
+`TinfoilError.attestationError`, in both cases before any replica is
+contacted. A pin whose project is outside `tinfoil-inference/`, or whose
+reference is malformed, fails the client's creation with
+`TinfoilError.configurationError` before any network I/O.
 
 ## Prompt cache
 

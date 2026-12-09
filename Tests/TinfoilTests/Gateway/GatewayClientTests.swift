@@ -7,7 +7,13 @@ import OpenAI
 /// network I/O, and live runs against Tinfoil's gateway.
 final class GatewayClientTests: XCTestCase {
     /// A valid pin set for tests in which the pinned model is never requested
-    private static let pins = ["pinned": ModelPin(repo: "tinfoilsh/pinned")]
+    private static let pins = ["pinned": ModelPin(project: "tinfoil-inference/pinned")]
+
+    /// A repository pin, without the deprecation warning of
+    /// `ModelPin(repo:policy:)`
+    private static func repoPin(_ repo: String, policy: Policy? = nil) -> ModelPin {
+        ModelPin(project: "", repository: repo, policy: policy)
+    }
 
     private func assertRefusedBeforeIO(
         _ expected: String,
@@ -37,15 +43,50 @@ final class GatewayClientTests: XCTestCase {
         await assertRefusedBeforeIO("must not carry a query or a fragment", url: URL(string: "https://gw.example/v1/?")!)
         await assertRefusedBeforeIO("must not carry a query or a fragment", url: URL(string: "https://gw.example/v1/#x")!)
         await assertRefusedBeforeIO("carry no credentials", url: URL(string: "https://user:pass@gw.example/v1/")!)
-        await assertRefusedBeforeIO("must belong to tinfoilsh/", modelPins: ["m": ModelPin(repo: "someone/model")])
-        await assertRefusedBeforeIO(#"model "m""#, modelPins: ["m": ModelPin(repo: "tinfoilsh/")])
-        await assertRefusedBeforeIO("freshness maximum age", modelPins: ["m": ModelPin(repo: "tinfoilsh/model", policy: Policy(freshnessMaxAge: -1))])
+        await assertRefusedBeforeIO("must belong to tinfoilsh/", modelPins: ["m": Self.repoPin("someone/model")])
+        await assertRefusedBeforeIO(#"model "m""#, modelPins: ["m": Self.repoPin("tinfoilsh/")])
+        await assertRefusedBeforeIO(
+            #"model pin "m" project "tinfoilsh/model" must belong to tinfoil-inference/"#,
+            modelPins: ["m": ModelPin(project: "tinfoilsh/model")]
+        )
+        await assertRefusedBeforeIO(
+            #"model pin "m" project "someone/model" must belong to tinfoil-inference/"#,
+            modelPins: ["m": ModelPin(project: "someone/model")]
+        )
+        for malformed in ["tinfoil-inference/", "tinfoil-inference/model@", "tinfoil-inference/model@sha256:00"] {
+            await assertRefusedBeforeIO(#"model "m""#, modelPins: ["m": ModelPin(project: malformed)])
+        }
+        await assertRefusedBeforeIO(
+            #"model pin "m" names both a project and a repository; name one"#,
+            modelPins: ["m": ModelPin(project: "tinfoil-inference/model", repository: "tinfoilsh/model", policy: nil)]
+        )
+        await assertRefusedBeforeIO(#"model pin "m" names neither a project nor a repository"#, modelPins: ["m": ModelPin(project: "")])
+        await assertRefusedBeforeIO(#"model pin "m" names neither a project nor a repository"#, modelPins: ["m": Self.repoPin("")])
+        await assertRefusedBeforeIO(
+            "freshness maximum age",
+            modelPins: ["m": ModelPin(project: "tinfoil-inference/model", policy: Policy(freshnessMaxAge: -1))]
+        )
+        await assertRefusedBeforeIO("freshness maximum age", modelPins: ["m": Self.repoPin("tinfoilsh/model", policy: Policy(freshnessMaxAge: -1))])
         // The gateway's policy is checked even when every pin sets its own.
         await assertRefusedBeforeIO(
             "freshness maximum age",
-            modelPins: ["m": ModelPin(repo: "tinfoilsh/model", policy: Policy())],
+            modelPins: ["m": ModelPin(project: "tinfoil-inference/model", policy: Policy())],
             policy: Policy(freshnessMaxAge: -1)
         )
+    }
+
+    /// The framework's reference parser accepts a project pin with a
+    /// revision and a digest.
+    func testAProjectPinWithARevisionAndADigestIsAccepted() async throws {
+        for reference in ["tinfoil-inference/model", "tinfoil-inference/model@v2", "tinfoil-inference/model@v2@sha256:" + String(repeating: "ab", count: 32)] {
+            let client = try await GatewayHTTPClient(options: .init(
+                modelPins: ["m": ModelPin(project: reference)],
+                url: URL(string: "https://gw.example/")!,
+                userCacheSecret: "test-secret",
+                catalog: { [:] }
+            ))
+            await client.close()
+        }
     }
 
     func testAnUnpinnedModelIsRefusedWithoutContactingAReplica() async throws {
@@ -55,7 +96,7 @@ final class GatewayClientTests: XCTestCase {
             userCacheSecret: "test-secret",
             catalog: {
                 [
-                    "pinned": CatalogEntry(repo: "tinfoilsh/pinned", hosts: ["p.example"]),
+                    "pinned": CatalogEntry(project: "tinfoil-inference/pinned", hosts: ["p.example"]),
                     "unpinned": CatalogEntry(repo: "tinfoilsh/unpinned", hosts: ["u.example"]),
                     "project": CatalogEntry(project: "tinfoil-inference/project", hosts: ["c.example"]),
                 ]
@@ -111,19 +152,62 @@ final class GatewayClientTests: XCTestCase {
         await client.close()
     }
 
-    /// A client with one model pinned to `tinfoilsh/pinned`, whose replica
-    /// serves documents with the given verdict.
-    private func pinnedGateway(serving verdict: String, verifier: FakeVerifier) async throws -> GatewayHTTPClient {
+    /// A client with the model "pinned" pinned to pin, whose catalog entry
+    /// names `tinfoilsh/pinned` and `tinfoil-inference/pinned`, and whose
+    /// replica serves documents with the given verdict. It records the URLs
+    /// that it fetches in urls.
+    private func pinnedGateway(
+        _ pin: ModelPin = GatewayClientTests.repoPin("tinfoilsh/pinned"),
+        catalog: String = #"{"pinned":{"repo":"tinfoilsh/pinned","project":"tinfoil-inference/pinned","hosts":["replica.example"]}}"#,
+        serving verdict: String,
+        verifier: FakeVerifier,
+        urls: Recorder<URL> = Recorder()
+    ) async throws -> GatewayHTTPClient {
         try await GatewayHTTPClient(
-            options: .init(modelPins: Self.pins, url: URL(string: "https://gw.example/")!, userCacheSecret: "test-secret"),
+            options: .init(modelPins: ["pinned": pin], url: URL(string: "https://gw.example/")!, userCacheSecret: "test-secret"),
             get: { url in
+                urls.record(url)
                 if url.path.hasSuffix("/catalog") {
-                    return Data(#"{"pinned":{"repo":"tinfoilsh/pinned","project":"tinfoil-inference/pinned","hosts":["replica.example"]}}"#.utf8)
+                    return Data(catalog.utf8)
                 }
                 return Data(FakeNetwork.document(verdict, for: url).utf8)
             },
             verifier: { _ in verifier }
         )
+    }
+
+    private func chat(_ model: String, through client: GatewayHTTPClient) -> URLRequest {
+        var request = URLRequest(url: URL(string: "chat/completions", relativeTo: client.baseURL)!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(#"{"model":"\#(model)","messages":[]}"#.utf8)
+        return request
+    }
+
+    /// Asserts that a verification and a request for the model "pinned"
+    /// both fail with an attestation error. The request fails before its
+    /// body is sent: a body would be sent only to a verified replica.
+    private func assertRefusedAttestation(_ client: GatewayHTTPClient, file: StaticString = #filePath, line: UInt = #line) async {
+        let isRefused = { (error: Error) -> Bool in
+            if case TinfoilError.attestationError = error {
+                return true
+            }
+            return false
+        }
+        do {
+            _ = try await client.ensureVerified(model: "pinned")
+            XCTFail("the replica should not satisfy the pin", file: file, line: line)
+        } catch {
+            XCTAssertTrue(isRefused(error), "\(error)", file: file, line: line)
+        }
+        do {
+            _ = try await client.data(for: chat("pinned", through: client))
+            XCTFail("a request for the pinned model should fail before its body is sent", file: file, line: line)
+        } catch {
+            XCTAssertTrue(isRefused(error), "The body is not sent: \(error)", file: file, line: line)
+        }
+        let replicas = await client.replicas
+        XCTAssertNil(replicas.first?.current, "No verification is kept for the replica.", file: file, line: line)
     }
 
     /// A pin names a GitHub repository alone. A replica that attests through
@@ -133,32 +217,9 @@ final class GatewayClientTests: XCTestCase {
     func testAPinnedModelsReplicaAttestingThroughARegistryProjectOfTheSameNameIsRefused() async throws {
         let verifier = FakeVerifier()
         let client = try await pinnedGateway(serving: "registry=tinfoilsh/pinned", verifier: verifier)
-        let isRefused = { (error: Error) -> Bool in
-            if case TinfoilError.attestationError = error {
-                return true
-            }
-            return false
-        }
-        do {
-            _ = try await client.ensureVerified(model: "pinned")
-            XCTFail("a registry project named like the pinned repository should not satisfy the pin")
-        } catch {
-            XCTAssertTrue(isRefused(error), "\(error)")
-        }
-        var request = URLRequest(url: URL(string: "chat/completions", relativeTo: client.baseURL)!)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = Data(#"{"model":"pinned","messages":[]}"#.utf8)
-        do {
-            _ = try await client.data(for: request)
-            XCTFail("a request for the pinned model should fail before its body is sent")
-        } catch {
-            XCTAssertTrue(isRefused(error), "The body is not sent: \(error)")
-        }
+        await assertRefusedAttestation(client)
         XCTAssertFalse(verifier.pins.isEmpty)
         XCTAssertTrue(verifier.pins.allSatisfy { $0 == Pin(repo: "tinfoilsh/pinned") }, "\(verifier.pins)")
-        let replicas = await client.replicas
-        XCTAssertNil(replicas.first?.current, "No verification is kept for the replica.")
         await client.close()
     }
 
@@ -174,15 +235,108 @@ final class GatewayClientTests: XCTestCase {
         await client.close()
     }
 
+    /// The deprecated public repository pin still pins a model to the
+    /// repository alone.
+    @available(*, deprecated, message: "exercises the deprecated ModelPin(repo:policy:)")
+    func testTheDeprecatedRepositoryPinStillVerifiesAgainstTheRepository() async throws {
+        let pin = ModelPin(repo: "tinfoilsh/pinned")
+        XCTAssertEqual(pin.repo, "tinfoilsh/pinned")
+        XCTAssertEqual(pin.project, "")
+        let verifier = FakeVerifier()
+        let client = try await pinnedGateway(pin, serving: "repository=tinfoilsh/pinned", verifier: verifier)
+        try await client.ensureVerified(model: "pinned")
+        XCTAssertEqual(verifier.pins, [Pin(repo: "tinfoilsh/pinned")])
+        await client.close()
+
+        let refused = try await pinnedGateway(pin, serving: "registry=tinfoilsh/pinned", verifier: FakeVerifier())
+        await assertRefusedAttestation(refused)
+        await refused.close()
+    }
+
+    /// A model pinned to a project whose catalog entry names that project is
+    /// verified against the complete pinned reference, its revision and
+    /// digest included, and reported with it.
+    func testAProjectPinIsVerifiedAgainstItsCompleteReference() async throws {
+        let reference = "tinfoil-inference/pinned@v2@sha256:" + String(repeating: "ab", count: 32)
+        let verifier = FakeVerifier()
+        let client = try await pinnedGateway(ModelPin(project: reference), serving: "registry=\(reference)", verifier: verifier)
+        let models = try await client.models()
+        XCTAssertEqual(models, ["pinned"])
+        try await client.ensureVerified(model: "pinned")
+        XCTAssertEqual(verifier.pins, [Pin(project: reference)])
+        let replicas = await client.replicas
+        XCTAssertEqual(replicas.map(\.reference), [reference])
+        XCTAssertEqual(replicas.map(\.pinnedModel), ["pinned"])
+        await client.close()
+    }
+
+    /// A replica whose config is another revision or digest of the pinned
+    /// project doesn't satisfy the pin, and no request is sealed to it.
+    func testAProjectPinsReplicaOfAnotherRevisionOrDigestIsRefused() async throws {
+        let digest = "@sha256:" + String(repeating: "ab", count: 32)
+        let offered = [
+            ("tinfoil-inference/pinned@v2", "registry=tinfoil-inference/pinned@v1"),
+            ("tinfoil-inference/pinned@v2\(digest)", "registry=tinfoil-inference/pinned@v2@sha256:\(String(repeating: "cd", count: 32))"),
+        ]
+        for (reference, verdict) in offered {
+            let verifier = FakeVerifier()
+            let client = try await pinnedGateway(ModelPin(project: reference), serving: verdict, verifier: verifier)
+            await assertRefusedAttestation(client)
+            XCTAssertFalse(verifier.pins.isEmpty)
+            XCTAssertTrue(verifier.pins.allSatisfy { $0 == Pin(project: reference) }, "\(verifier.pins)")
+            await client.close()
+        }
+    }
+
+    /// A project pin is not satisfied by repository collateral for the same
+    /// name, since the two namespaces have unrelated owners.
+    func testAProjectPinsReplicaAttestingThroughARepositoryIsRefused() async throws {
+        let verifier = FakeVerifier()
+        let client = try await pinnedGateway(
+            ModelPin(project: "tinfoil-inference/pinned"),
+            serving: "repository=tinfoil-inference/pinned",
+            verifier: verifier
+        )
+        await assertRefusedAttestation(client)
+        XCTAssertFalse(verifier.pins.isEmpty)
+        XCTAssertTrue(verifier.pins.allSatisfy { $0 == Pin(project: "tinfoil-inference/pinned") }, "\(verifier.pins)")
+        await client.close()
+    }
+
+    /// A model pinned to a project whose catalog entry names only a
+    /// repository is refused without contacting a replica.
+    func testAProjectPinWhoseEntryNamesOnlyARepositoryIsRefused() async throws {
+        let urls = Recorder<URL>()
+        let client = try await pinnedGateway(
+            ModelPin(project: "tinfoil-inference/pinned"),
+            catalog: #"{"pinned":{"repo":"tinfoilsh/pinned","hosts":["replica.example"]}}"#,
+            serving: "registry=tinfoil-inference/pinned",
+            verifier: FakeVerifier(),
+            urls: urls
+        )
+        let models = try await client.models()
+        XCTAssertEqual(models, [])
+        do {
+            _ = try await client.data(for: chat("pinned", through: client))
+            XCTFail("expected a configuration error")
+        } catch TinfoilError.configurationError(let failure) {
+            XCTAssertEqual(failure.message, #"model "pinned" has no valid bare tinfoil-inference/ project with replicas in the gateway catalog"#)
+        }
+        XCTAssertTrue(urls.values.allSatisfy { $0.path.hasSuffix("/catalog") }, "No replica is contacted: \(urls.values)")
+        let replicas = await client.replicas
+        XCTAssertTrue(replicas.isEmpty)
+        await client.close()
+    }
+
     /// A gateway that records every URL that the client fetches: the
     /// catalog, and each replica's attestation document through the relay.
     private func recordingGateway(url: URL?, urls: Recorder<URL>) async throws -> GatewayHTTPClient {
         try await GatewayHTTPClient(
-            options: .init(modelPins: ["m": ModelPin(repo: "tinfoilsh/model-repo")], url: url, userCacheSecret: "test-secret"),
+            options: .init(modelPins: ["m": ModelPin(project: "tinfoil-inference/model")], url: url, userCacheSecret: "test-secret"),
             get: { url in
                 urls.record(url)
                 if url.path.hasSuffix("/catalog") {
-                    return Data(#"{"m":{"repo":"tinfoilsh/model-repo","hosts":["replica.example"]}}"#.utf8)
+                    return Data(#"{"m":{"project":"tinfoil-inference/model","hosts":["replica.example"]}}"#.utf8)
                 }
                 return Data(FakeNetwork.document("ok", for: url).utf8)
             },
@@ -257,7 +411,7 @@ final class GatewayClientTests: XCTestCase {
     /// Pins each model that catalog lists without a usable project to the
     /// repository that it names.
     private func repositoryPins(of catalog: Catalog) -> [String: ModelPin] {
-        catalog.filter { !$0.value.hasTrustedProject }.mapValues { ModelPin(repo: $0.repo) }
+        catalog.filter { !$0.value.hasTrustedProject }.mapValues { Self.repoPin($0.repo) }
     }
 
     /// Fetches the gateway's catalog and verifies a replica through it, which

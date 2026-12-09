@@ -5,25 +5,80 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Pins a gateway model to `tinfoilsh/name[@tag][@sha256:digest]`. The
-/// model's replicas are verified against that GitHub repository alone: a
-/// replica that attests through a config registry project of the same name
-/// doesn't satisfy the pin, since the two namespaces have unrelated owners.
+/// Pins a gateway model to a config registry project of Tinfoil's,
+/// `tinfoil-inference/name[@revision][@sha256:digest]`, with
+/// `init(project:policy:)`. The model's replicas are verified against the
+/// complete project reference, as `Trust.project(_:)` without registry IDs
+/// verifies it, under the pin's policy.
+///
+/// A pin can instead name a GitHub repository,
+/// `tinfoilsh/name[@tag][@sha256:digest]`, with the deprecated
+/// `init(repo:policy:)`. Neither kind of pin is satisfied by collateral for
+/// the other namespace, even under the same name, since the two namespaces
+/// have unrelated owners.
 ///
 /// Experimental: the gateway route is new, and this API may change or be
 /// removed in a later release.
 public struct ModelPin: Sendable {
-    /// The trusted `tinfoilsh/name[@tag][@sha256:digest]` that the model's
-    /// replicas must run
-    public let repo: String
+    /// The `tinfoil-inference/name[@revision][@sha256:digest]` config
+    /// registry project that the model's replicas must run, or empty for a
+    /// repository pin
+    public let project: String
+    private let repository: String
     /// The pin's verification policy: nil inherits the gateway client's; a
     /// policy replaces it entirely, so an unset field takes the SDK's
     /// default rather than the gateway client's.
     public let policy: Policy?
 
+    /// The `tinfoilsh/name[@tag][@sha256:digest]` GitHub repository that the
+    /// model's replicas must run, or empty for a project pin
+    @available(*, deprecated, message: "Repository pins match only v2 collateral, and Tinfoil's model enclaves attest through tinfoil-inference/ config registry projects. Use project; repository pins will be removed along with v2 collateral.")
+    public var repo: String { repository }
+
+    /// Pins a model to a `tinfoil-inference/` config registry project.
+    public init(project: String, policy: Policy? = nil) {
+        self.init(project: project, repository: "", policy: policy)
+    }
+
+    /// Pins a model to a `tinfoilsh/` GitHub repository. Its replicas are
+    /// verified against that repository alone.
+    @available(*, deprecated, message: "Repository pins match only v2 collateral, and Tinfoil's model enclaves attest through tinfoil-inference/ config registry projects. Use init(project:policy:); repository pins will be removed along with v2 collateral.")
     public init(repo: String, policy: Policy? = nil) {
-        self.repo = repo
+        self.init(project: "", repository: repo, policy: policy)
+    }
+
+    /// A pin with either reference, or both or neither, which the public
+    /// initializers can't express and the gateway client refuses
+    init(project: String, repository: String, policy: Policy?) {
+        self.project = project
+        self.repository = repository
         self.policy = policy
+    }
+
+    /// The pinned project or repository, checked to name exactly one of
+    /// them, a project of Tinfoil's config registry namespace or a
+    /// repository of Tinfoil's
+    func reference(model: String) throws -> String {
+        switch (project.isEmpty, repository.isEmpty) {
+        case (false, false):
+            throw TinfoilError.configuration("model pin \"\(model)\" names both a project and a repository; name one")
+        case (true, true):
+            throw TinfoilError.configuration("model pin \"\(model)\" names neither a project nor a repository")
+        case (false, true):
+            guard project.hasPrefix(GatewayCatalog.trustedProjectNamespace) else {
+                throw TinfoilError.configuration(
+                    "model pin \"\(model)\" project \"\(project)\" must belong to \(GatewayCatalog.trustedProjectNamespace)"
+                )
+            }
+            return project
+        case (true, false):
+            guard repository.hasPrefix(GatewayCatalog.trustedRepoOwner) else {
+                throw TinfoilError.configuration(
+                    "model pin \"\(model)\" repository \"\(repository)\" must belong to \(GatewayCatalog.trustedRepoOwner)"
+                )
+            }
+            return repository
+        }
     }
 }
 
@@ -88,13 +143,25 @@ extension EnclaveConnection: GatewayReplica {
     }
 }
 
-/// The pinned models and the repository and trust policy that each one's
-/// replicas are verified against, and the policy for the other models, which
-/// are served from the catalog's trusted projects
+/// The pinned models and the project or repository and trust policy that each
+/// one's replicas are verified against, and the policy for the other models,
+/// which are served from the catalog's trusted projects
 struct GatewayPolicy: Sendable {
     struct Pin: Sendable {
-        let repo: String
+        /// A `tinfoil-inference/` project or a `tinfoilsh/` repository, with
+        /// any revision, tag or digest
+        let reference: String
         let attestor: Attestor
+
+        var isProject: Bool {
+            reference.hasPrefix(GatewayCatalog.trustedProjectNamespace)
+        }
+
+        /// The reference without its revision, tag or digest, as the catalog
+        /// names it
+        var name: String {
+            reference.split(separator: "@", maxSplits: 1).first.map(String.init) ?? reference
+        }
     }
 
     let pins: [String: Pin]
@@ -102,25 +169,31 @@ struct GatewayPolicy: Sendable {
     let attestor: Attestor
 
     /// - Parameters:
-    ///   - pins: Each pinned model's repository and its own policy, or nil
-    ///     to inherit `attestor`
+    ///   - pins: Each pinned model's `tinfoil-inference/` project or
+    ///     `tinfoilsh/` repository and its own policy, or nil to inherit
+    ///     `attestor`
     ///   - attestor: The policy for models without a pin and for the pins
     ///     that set none
-    init(pins: [String: (repo: String, attestor: Attestor?)], attestor: Attestor) throws {
+    init(pins: [String: (reference: String, attestor: Attestor?)], attestor: Attestor) throws {
         var checked: [String: Pin] = [:]
         for (model, pin) in pins {
             let pinAttestor = pin.attestor ?? attestor
-            guard !model.trimmingCharacters(in: .whitespaces).isEmpty, pin.repo.hasPrefix(GatewayCatalog.trustedRepoOwner) else {
+            guard !model.trimmingCharacters(in: .whitespaces).isEmpty else {
+                throw TinfoilError.configuration("model pin \"\(model)\" must name a model")
+            }
+            guard pin.reference.hasPrefix(GatewayCatalog.trustedProjectNamespace)
+                || pin.reference.hasPrefix(GatewayCatalog.trustedRepoOwner)
+            else {
                 throw TinfoilError.configuration(
-                    "model pin \"\(model)\" repository \"\(pin.repo)\" must belong to \(GatewayCatalog.trustedRepoOwner)"
+                    "model pin \"\(model)\" reference \"\(pin.reference)\" must belong to \(GatewayCatalog.trustedProjectNamespace) or \(GatewayCatalog.trustedRepoOwner)"
                 )
             }
             do {
-                try pinAttestor.checkPinVerifiability(GatewayCatalog.pin(pin.repo))
+                try pinAttestor.checkPinVerifiability(GatewayCatalog.pin(pin.reference))
             } catch let error as TinfoilError {
                 throw TinfoilError.configuration("model \"\(model)\": \(error.message)")
             }
-            checked[model] = Pin(repo: pin.repo, attestor: pinAttestor)
+            checked[model] = Pin(reference: pin.reference, attestor: pinAttestor)
         }
         self.pins = checked
         self.attestor = attestor
@@ -137,16 +210,26 @@ struct GatewayPolicy: Sendable {
             }
             return (entry.hosts, GatewayRouter.Replica(host: "", reference: entry.project, pinnedModel: model))
         }
+        if pin.isProject {
+            guard let entry = catalog[model], entry.hasTrustedProject else {
+                throw TinfoilError.configuration(
+                    "model \"\(model)\" has no valid bare \(GatewayCatalog.trustedProjectNamespace) project with replicas in the gateway catalog"
+                )
+            }
+            guard entry.project == pin.name else {
+                throw TinfoilError.attestation("model \"\(model)\": expected project \"\(pin.name)\", gateway offered \"\(entry.project)\"")
+            }
+            return (entry.hosts, GatewayRouter.Replica(host: "", reference: pin.reference, pinnedModel: model))
+        }
         guard let entry = catalog[model], entry.hasTrustedRepo else {
             throw TinfoilError.configuration(
                 "model \"\(model)\" has no valid bare \(GatewayCatalog.trustedRepoOwner) repository with replicas in the gateway catalog"
             )
         }
-        let repo = pin.repo.split(separator: "@", maxSplits: 1).first.map(String.init) ?? pin.repo
-        guard entry.repo == repo else {
-            throw TinfoilError.attestation("model \"\(model)\": expected repository \"\(repo)\", gateway offered \"\(entry.repo)\"")
+        guard entry.repo == pin.name else {
+            throw TinfoilError.attestation("model \"\(model)\": expected repository \"\(pin.name)\", gateway offered \"\(entry.repo)\"")
         }
-        return (entry.hosts, GatewayRouter.Replica(host: "", reference: pin.repo, pinnedModel: model))
+        return (entry.hosts, GatewayRouter.Replica(host: "", reference: pin.reference, pinnedModel: model))
     }
 
     /// The policy that a replica is verified under: the policy of its pin,
@@ -159,8 +242,8 @@ struct GatewayPolicy: Sendable {
 /// Seals each request to a verified replica of the model it names. Cache
 /// prefixes keep a conversation on one replica across requests.
 actor GatewayRouter {
-    /// A replica as verified: its host, the pinned repository or the
-    /// catalog's project, and the model whose policy applies. One host can be
+    /// A replica as verified: its host, the pinned project or repository or
+    /// the catalog's project, and the model whose policy applies. One host can be
     /// verified under several pins, and each is verified independently.
     struct Replica: Hashable, Sendable {
         var host: String
