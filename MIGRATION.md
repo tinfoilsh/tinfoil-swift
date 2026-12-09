@@ -103,7 +103,7 @@ initializer returns, so there is no separate `verify()`.
 | `releaseTag` | `codeTag` (`""` when there is none) |
 | `codeMeasurement`, `enclaveMeasurement` | `codeMeasurement`, `enclaveMeasurement` (`VerifiedFacts.Measurement`) |
 | `tlsPublicKey` | `tlsPublicKeyFingerprint` |
-| `hpkePublicKey` | `hpkePublicKey`, which every verified enclave endorses; see "HPKE keys" |
+| `hpkePublicKey` | `hpkePublicKey` (`""` for a TLS-only enclave) |
 | `verifier`, `verifiedAt` | `metadata.verifier`, `metadata.verifiedAt` (a `Date`), on the report |
 | `securityVerified`, `steps` | the report's `steps`; `verifiedFacts` are set only when every step passed |
 | — | `freshnessExpiresAt`, `cryptoMaterial`, and `config`, `runtime` and `platform` for a deployment verified from its config |
@@ -183,10 +183,11 @@ MLKEM768-X25519 key as an optional `hpke-pq` item, which the new
 can use it; a failed report's `MeasuredFacts.hpkePQPublicKeyFingerprint`
 (`hpke_pq_public_key_fp`) is its fingerprint.
 
-Every enclave must now endorse an `hpke` key: a document without an `hpke`
-item, as a TLS-only enclave's, now fails verification with `.attestationError`
-under either transport, as does an `hpke` item in any format but the two
-above or an `hpke-pq` item in any format but MLKEM768-X25519.
+An `hpke` item in any format but the two above, or an `hpke-pq` item in any
+format but MLKEM768-X25519, now fails verification with `.attestationError`
+under either transport. EHBP still needs an `hpke` item: a document without
+one fails EHBP verification even when it has an `hpke-pq` item, and verifies
+for `.tls` as before.
 
 EHBP can seal to a hybrid key only from iOS, iPadOS, macOS, tvOS, watchOS and
 visionOS 26, where CryptoKit implements MLKEM768-X25519. On iOS 17 to 18 and
