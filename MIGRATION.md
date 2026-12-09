@@ -298,6 +298,15 @@ longer verified against the catalog's repository.
 | `GatewayOptions()` with no pins, serving every model in the catalog | `GatewayOptions()` serves the models whose catalog entry names a bare `tinfoil-inference/<name>` project, without a tag, revision or digest; pin any other model to serve it: `GatewayOptions(modelPins: ["model": ModelPin(repo: "tinfoilsh/repo")])` |
 | `ReplicaVerification.pinnedModel` of `""` for an unpinned model | always the model's name |
 
+After 0.9.0, a pinned model's replicas are verified against the pinned
+`tinfoilsh/` repository alone. A replica that attests through a config
+registry project named like the pinned repository no longer satisfies the
+pin, and a request to it fails with `TinfoilError.attestationError` before
+its body is sent, since the two namespaces have unrelated owners. Tinfoil's
+gateway lists its models under `tinfoil-inference/` projects, which models
+without a pin are verified against, so no working pin relied on the wider
+check.
+
 ## Prompt cache
 
 The SDK no longer reads `TINFOIL_USER_CACHE_SECRET` or

@@ -247,7 +247,9 @@ public struct GatewayOptions: Sendable {
     /// gets one. Request paths join under it, so a URL with credentials, a
     /// query or a fragment, even an empty one, is refused.
     public var url: URL?
-    /// Pins models to repositories. A model without a pin is served only
+    /// Pins models to repositories, which a pinned model's replicas are
+    /// verified against alone, never against a config registry project of
+    /// the same name. A model without a pin is served only
     /// from the `tinfoil-inference` config registry project that the catalog
     /// names for it, which its replicas are verified against; a request for
     /// any other model fails with `TinfoilError.configurationError` without

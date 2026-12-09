@@ -100,7 +100,7 @@ final class GatewayClientTests: XCTestCase {
                 if url.path.hasSuffix("/catalog") {
                     return Data(#"{"m":{"project":"tinfoil-inference/project","hosts":["replica.example"]}}"#.utf8)
                 }
-                return Data(FakeNetwork.document("ok", for: url).utf8)
+                return Data(FakeNetwork.document("registry=tinfoil-inference/project", for: url).utf8)
             },
             verifier: { _ in verifier }
         )
@@ -108,6 +108,69 @@ final class GatewayClientTests: XCTestCase {
         XCTAssertEqual(verifier.pins, [Pin(project: "tinfoil-inference/project")])
         let replicas = await client.replicas
         XCTAssertEqual(replicas.map(\.reference), ["tinfoil-inference/project"])
+        await client.close()
+    }
+
+    /// A client with one model pinned to `tinfoilsh/pinned`, whose replica
+    /// serves documents with the given verdict.
+    private func pinnedGateway(serving verdict: String, verifier: FakeVerifier) async throws -> GatewayHTTPClient {
+        try await GatewayHTTPClient(
+            options: .init(modelPins: Self.pins, url: URL(string: "https://gw.example/")!, userCacheSecret: "test-secret"),
+            get: { url in
+                if url.path.hasSuffix("/catalog") {
+                    return Data(#"{"pinned":{"repo":"tinfoilsh/pinned","project":"tinfoil-inference/pinned","hosts":["replica.example"]}}"#.utf8)
+                }
+                return Data(FakeNetwork.document(verdict, for: url).utf8)
+            },
+            verifier: { _ in verifier }
+        )
+    }
+
+    /// A pin names a GitHub repository alone. A replica that attests through
+    /// a config registry project named like the pinned repository doesn't
+    /// satisfy it, since the two namespaces have unrelated owners, and no
+    /// request is sealed to it.
+    func testAPinnedModelsReplicaAttestingThroughARegistryProjectOfTheSameNameIsRefused() async throws {
+        let verifier = FakeVerifier()
+        let client = try await pinnedGateway(serving: "registry=tinfoilsh/pinned", verifier: verifier)
+        let isRefused = { (error: Error) -> Bool in
+            if case TinfoilError.attestationError = error {
+                return true
+            }
+            return false
+        }
+        do {
+            _ = try await client.ensureVerified(model: "pinned")
+            XCTFail("a registry project named like the pinned repository should not satisfy the pin")
+        } catch {
+            XCTAssertTrue(isRefused(error), "\(error)")
+        }
+        var request = URLRequest(url: URL(string: "chat/completions", relativeTo: client.baseURL)!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(#"{"model":"pinned","messages":[]}"#.utf8)
+        do {
+            _ = try await client.data(for: request)
+            XCTFail("a request for the pinned model should fail before its body is sent")
+        } catch {
+            XCTAssertTrue(isRefused(error), "The body is not sent: \(error)")
+        }
+        XCTAssertFalse(verifier.pins.isEmpty)
+        XCTAssertTrue(verifier.pins.allSatisfy { $0 == Pin(repo: "tinfoilsh/pinned") }, "\(verifier.pins)")
+        let replicas = await client.replicas
+        XCTAssertNil(replicas.first?.current, "No verification is kept for the replica.")
+        await client.close()
+    }
+
+    /// A replica that attests through the pinned repository's collateral
+    /// still satisfies the pin.
+    func testAPinnedModelsReplicaAttestingThroughThePinnedRepositoryIsVerified() async throws {
+        let verifier = FakeVerifier()
+        let client = try await pinnedGateway(serving: "repository=tinfoilsh/pinned", verifier: verifier)
+        try await client.ensureVerified(model: "pinned")
+        XCTAssertEqual(verifier.pins, [Pin(repo: "tinfoilsh/pinned")])
+        let replicas = await client.replicas
+        XCTAssertEqual(replicas.map(\.reference), ["tinfoilsh/pinned"])
         await client.close()
     }
 
