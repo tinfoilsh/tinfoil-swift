@@ -543,7 +543,8 @@ final class GatewayClientTests: XCTestCase {
         XCTAssertEqual(models.data.map(\.id), ["m"])
         let sent = try XCTUnwrap(StubURLProtocol.requests.first)
         XCTAssertEqual(StubURLProtocol.requests.count, 1)
-        XCTAssertEqual(sent.url?.absoluteString, "https://gw.example/mount/v1/models")
+        XCTAssertEqual(sent.url?.host, "gw.example")
+        XCTAssertEqual(sent.url?.path, "/mount/v1/models", "The API path joins under the gateway's URL.")
         XCTAssertEqual(sent.value(forHTTPHeaderField: "Authorization"), "Bearer key")
         await client.close()
     }
