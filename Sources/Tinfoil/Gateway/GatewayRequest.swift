@@ -18,13 +18,15 @@ enum GatewayRequest {
     // The salt and the cache-prefix key are derived from the secret and the
     // API key under these labels, as every SDK derives them.
     private static let cacheSaltDomainTag = "tinfoil/client-cache-salt/v2"
-    private static let cacheRouteDomainTag = "tinfoil/client-cache-route/v2"
+    private static let cacheRouteDomainTag = "tinfoil/client-cache-route/v3"
 
     /// Returns request ready to route. A POST with a JSON object body gets the
     /// model header from its `model` member, unless the caller set one, and,
     /// on an endpoint whose prompts are cached, a `cache_salt` member in place
     /// of any `user_cache_secret`, with a cache-prefix header that keeps a
-    /// conversation on one replica, so the secret itself is not sent.
+    /// conversation whose prompt reaches `GatewayCachePrefix.minimumPromptBytes`,
+    /// or that sets a `prompt_cache_key`, on one replica, so the secret itself
+    /// is not sent.
     /// A multipart upload without a model header must carry exactly one
     /// `model` field. Other requests are returned unchanged.
     static func prepare(_ request: URLRequest, secret: String) throws -> URLRequest {
@@ -64,7 +66,7 @@ enum GatewayRequest {
             prepared.setValue(model, forHTTPHeaderField: modelHeader)
         }
         if scoped {
-            let scopedBody = scopeCache(&prepared, members: members, clientSecret: secret)
+            let scopedBody = scopeCache(&prepared, path: request.url?.path ?? "", members: members, clientSecret: secret)
             prepared.httpBody = scopedBody
             if prepared.value(forHTTPHeaderField: "Content-Length") != nil {
                 prepared.setValue(String(scopedBody.count), forHTTPHeaderField: "Content-Length")
@@ -89,9 +91,10 @@ enum GatewayRequest {
 
     /// Replaces the body's `user_cache_secret` with the `cache_salt` derived
     /// from it, or from the client's secret when the body has no non-empty
-    /// string one, and sets the cache-prefix header. Without a secret the body
-    /// is returned unchanged. Every other member keeps the caller's bytes.
-    private static func scopeCache(_ request: inout URLRequest, members: JSONObjectMembers, clientSecret: String) -> Data {
+    /// string one, and sets the cache-prefix header of a request to path.
+    /// Without a secret the body is returned unchanged. Every other member
+    /// keeps the caller's bytes.
+    private static func scopeCache(_ request: inout URLRequest, path: String, members: JSONObjectMembers, clientSecret: String) -> Data {
         let bodySecret = members.string(UserCacheSecret.bodyField) ?? ""
         let secret = bodySecret.isEmpty ? clientSecret : bodySecret
         guard !secret.isEmpty else {
@@ -100,9 +103,9 @@ enum GatewayRequest {
         let apiKey = Data(bearerCredential(request.value(forHTTPHeaderField: "Authorization") ?? "").utf8)
         let salt = derive(secret: secret, apiKey: apiKey, tag: cacheSaltDomainTag)
         request.setValue(nil, forHTTPHeaderField: cachePrefixHeader)
-        if let head = promptHead(members) {
+        if let input = GatewayCachePrefix.input(path: path, members: members) {
             let key = SymmetricKey(data: derive(secret: secret, apiKey: apiKey, tag: cacheRouteDomainTag))
-            let prefix = HMAC<SHA256>.authenticationCode(for: head, using: key)
+            let prefix = HMAC<SHA256>.authenticationCode(for: input, using: key)
             request.setValue(prefix.map { String(format: "%02x", $0) }.joined(), forHTTPHeaderField: cachePrefixHeader)
         }
         let encodedSalt = salt.base64EncodedString()
@@ -136,27 +139,6 @@ enum GatewayRequest {
             return ""
         }
         return trimmed[trimmed.index(after: space)...].trimmingCharacters(in: .whitespaces)
-    }
-
-    /// The part of the prompt that later turns of a conversation share: the
-    /// instructions, else the first element of the messages, input or prompt,
-    /// or the whole member when it isn't an array. The bytes are the caller's.
-    private static func promptHead(_ members: JSONObjectMembers) -> Data? {
-        if let instructions = members.string("instructions"), !instructions.isEmpty {
-            return members.raw("instructions")
-        }
-        for name in ["messages", "input", "prompt"] {
-            guard let raw = members.raw(name), raw != Data("null".utf8) else {
-                continue
-            }
-            guard raw.first == UInt8(ascii: "[") else {
-                return raw
-            }
-            if let first = JSONObjectMembers.firstElement(ofArray: raw) {
-                return first
-            }
-        }
-        return nil
     }
 
     /// The media type, lowercased, and its parameters, or nil for a header
@@ -320,20 +302,6 @@ struct JSONObjectMembers {
         }
         output.append(UInt8(ascii: "}"))
         return output
-    }
-
-    /// The first element of a JSON array, as written, or nil for an empty or
-    /// malformed array
-    static func firstElement(ofArray raw: Data) -> Data? {
-        let bytes = [UInt8](raw)
-        var index = 1
-        UserCacheSecret.skipWhitespace(in: bytes, index: &index)
-        guard index < bytes.count, bytes[index] != UInt8(ascii: "]"),
-              let end = valueEnd(bytes, from: index)
-        else {
-            return nil
-        }
-        return Data(bytes[index..<end])
     }
 
     /// Where the value starting at start ends: a string or container by

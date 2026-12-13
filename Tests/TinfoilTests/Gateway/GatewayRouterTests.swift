@@ -7,6 +7,8 @@ import Foundation
 /// pins, and closing.
 final class GatewayRouterTests: XCTestCase {
     private static let base = URL(string: "https://gw.example/v1/")!
+    /// Enough requests for a random choice to reach more than one replica
+    private static let floorRequests = 32
 
     /// A replica that verifies unless told not to and answers each send from
     /// a script, recording what it was sent.
@@ -118,7 +120,8 @@ final class GatewayRouterTests: XCTestCase {
 
         func router(
             pins: [String: (reference: String, attestor: Attestor?)] = Harness.pins,
-            attestor: Attestor = Attestor(verifier: FakeVerifier())
+            attestor: Attestor = Attestor(verifier: FakeVerifier()),
+            secret: String = ""
         ) throws -> GatewayRouter {
             try GatewayRouter(
                 baseURL: GatewayRouterTests.base,
@@ -127,7 +130,7 @@ final class GatewayRouterTests: XCTestCase {
                     self.lock.withLock { self._catalogReads += 1 }
                     return self.catalog
                 },
-                secret: "",
+                secret: secret,
                 makeReplica: { replica, attestor in
                     let fake = FakeReplica(replica, fails: self.failing.contains(replica.host), respond: self.respond) { host in
                         self.lock.withLock { self._sealedTo.append(host) }
@@ -297,6 +300,37 @@ final class GatewayRouterTests: XCTestCase {
         let response = try await harness.router().open(chat(prefix: "m"))
         XCTAssertEqual(response.response.statusCode, 412)
         XCTAssertEqual(harness.sealedTo.count, 1)
+    }
+
+    /// A prompt under the prefix floor goes to any replica, as a request
+    /// without a prefix does; a prompt at the floor goes to its prefix's
+    /// replica.
+    func testPromptsUnderTheFloorAreNotKeptOnOneReplica() async throws {
+        let hosts = ["a.example", "b.example", "c.example", "d.example"]
+        // The replica that a new client seals a chat request with prompt to,
+        // and the request's cache prefix.
+        func sealedTo(_ prompt: String) async throws -> (host: String, prefix: String) {
+            let harness = Harness()
+            var request = chat()
+            request.httpBody = Data(#"{"model":"m","messages":[{"role":"user","content":"\#(prompt)"}]}"#.utf8)
+            _ = try await harness.router(secret: "test-secret").open(request)
+            let sent = try XCTUnwrap(harness.replicas.first { !$0.sent.isEmpty }?.sent.first)
+            return (try XCTUnwrap(harness.sealedTo.first), sent.value(forHTTPHeaderField: GatewayRequest.cachePrefixHeader) ?? "")
+        }
+
+        var picked: Set<String> = []
+        for _ in 0..<Self.floorRequests {
+            let (host, prefix) = try await sealedTo("hello")
+            XCTAssertEqual(prefix, "")
+            picked.insert(host)
+        }
+        XCTAssertGreaterThan(picked.count, 1, "A short prompt is sent to more than one replica.")
+
+        for _ in 0..<Self.floorRequests {
+            let (host, prefix) = try await sealedTo(String(repeating: "x", count: GatewayCachePrefix.minimumPromptBytes))
+            XCTAssertFalse(prefix.isEmpty)
+            XCTAssertEqual(host, GatewayRouter.rank(hosts, prefix: prefix, first: "").first, "A long prompt is sent to its prefix's replica.")
+        }
     }
 
     func testAnUpgradeIsRefusedBeforeTheCatalogIsRead() async throws {
