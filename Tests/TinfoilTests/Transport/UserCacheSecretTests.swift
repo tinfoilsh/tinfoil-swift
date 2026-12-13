@@ -120,33 +120,24 @@ final class UserCacheSecretTests: XCTestCase {
         XCTAssertEqual(connection.userCacheSecret, try process.value())
     }
 
-    func testAGatewayWhoseSecretCantBeGeneratedFailsBeforeAnyNetworkIO() async throws {
+    func testAGatewayWhoseSecretCantBeGeneratedIsNotCreated() throws {
         let process = UserCacheSecret.ProcessSecret(random: failingOnce(status: errSecAllocate))
         let gets = Calls()
         let options = GatewayOptions(
             modelPins: ["pinned": ModelPin(project: "tinfoil-inference/pinned")],
             url: URL(string: "https://gateway.example/")!
         )
-        let get: @Sendable (URL) async throws -> Data = { _ in
+        let get: GatewaySelector.Get = { _, _ in
             _ = gets.record()
             throw TinfoilError.network("no network in this test")
         }
-        do {
-            _ = try await GatewayHTTPClient(options: options, get: get, verifier: { _ in FakeVerifier() }, processSecret: process)
-            XCTFail("expected SecureRandomError")
-        } catch {
+        XCTAssertThrowsError(try GatewayHTTPClient(options: options, get: get, verifier: { _ in FakeVerifier() }, processSecret: process)) { error in
             XCTAssertEqual(error as? SecureRandomError, SecureRandomError(status: errSecAllocate))
         }
-        XCTAssertEqual(gets.made, 0, "Neither the catalog nor an attestation document is fetched.")
-        // A later client generates the secret, and then reads the catalog.
-        do {
-            _ = try await GatewayHTTPClient(options: options, get: get, verifier: { _ in FakeVerifier() }, processSecret: process)
-            XCTFail("expected the catalog fetch to fail")
-        } catch let error as TinfoilError {
-            guard case .networkError = error else { return XCTFail("expected a network error, got \(error)") }
-        }
-        XCTAssertGreaterThan(gets.made, 0, "The catalog is fetched once the secret was generated.")
+        // A later client generates the secret.
+        _ = try GatewayHTTPClient(options: options, get: get, verifier: { _ in FakeVerifier() }, processSecret: process)
         assertIsGeneratedSecret(try process.value())
+        XCTAssertEqual(gets.made, 0, "Creating a gateway client fetches nothing.")
     }
 
     func testAnEnclaveTheCallerNamesGetsNoSecret() throws {

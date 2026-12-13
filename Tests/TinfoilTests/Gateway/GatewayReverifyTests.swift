@@ -31,7 +31,7 @@ final class GatewayReverifyTests: XCTestCase {
             router = GatewayRouter(
                 baseURL: base,
                 policy: try GatewayPolicy(pins: ["m": ("tinfoilsh/model-repo", nil)], attestor: attestor),
-                catalog: { ["m": CatalogEntry(repo: "tinfoilsh/model-repo", hosts: self.hosts)] },
+                source: .catalog({ ["m": CatalogEntry(repo: "tinfoilsh/model-repo", hosts: self.hosts)] }),
                 secret: "",
                 makeReplica: { replica, attestor in
                     try EnclaveConnection(

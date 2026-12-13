@@ -125,7 +125,7 @@ final class ReportHostTests: XCTestCase {
         let router = GatewayRouter(
             baseURL: base,
             policy: try GatewayPolicy(pins: ["m": ("tinfoilsh/model-repo", nil)], attestor: attestor),
-            catalog: { ["m": CatalogEntry(repo: "tinfoilsh/model-repo", hosts: hosts)] },
+            source: .catalog({ ["m": CatalogEntry(repo: "tinfoilsh/model-repo", hosts: hosts)] }),
             secret: "",
             makeReplica: { replica, attestor in
                 try EnclaveConnection(

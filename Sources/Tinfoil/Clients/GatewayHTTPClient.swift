@@ -12,6 +12,14 @@ import FoundationNetworking
 /// before it is sent, since a server could read a different repeat from the
 /// one that the client routed on.
 ///
+/// The gateway selects a caller's first replica of a model, a caller being
+/// the model together with the request's `Authorization` header: the client
+/// asks it for one when it knows none, verifies the attestation document
+/// that comes with the answer under its own policy before it seals anything,
+/// and then seals to the replicas that the gateway names for the caller.
+/// With the `catalog` option, the client selects among the catalog's hosts
+/// instead.
+///
 /// Experimental: the gateway route is new, and this API may change or be
 /// removed in a later release.
 public final class GatewayHTTPClient: Sendable {
@@ -21,34 +29,33 @@ public final class GatewayHTTPClient: Sendable {
 
     let router: GatewayRouter
 
-    /// Creates a client and fetches the gateway's catalog, so that an
-    /// unreachable gateway fails here rather than on the first request. The
-    /// configuration is checked before any network I/O. A model's replicas
-    /// are verified on its first request, so creating the client doesn't
-    /// check that the catalog lists the pinned models; a request for a model
-    /// that the catalog doesn't list fails. Without a non-empty
+    /// Creates a client, checking its configuration, without any network
+    /// I/O: a model's replica is selected and verified on the model's first
+    /// request, so an unreachable gateway fails there, and the pins may name
+    /// models that the gateway doesn't serve. Without a non-empty
     /// `userCacheSecret`, the client uses the secret that is generated once
     /// per process; when it can't be generated, this throws
-    /// `SecureRandomError`, before any network I/O.
+    /// `SecureRandomError`.
     ///
     /// - Parameter options: The client's options; each one's default applies
     ///   when it is not set
-    public convenience init(options: GatewayOptions) async throws {
-        try await self.init(options: options, get: nil, verifier: { try GoAttestationVerifier(trust: nil, policy: $0) })
+    public convenience init(options: GatewayOptions) throws {
+        try self.init(options: options, get: nil, verifier: { try GoAttestationVerifier(trust: nil, policy: $0) })
     }
 
     /// - Parameters:
-    ///   - get: Fetches the catalog and the replicas' attestation documents;
-    ///     nil fetches them over the network
+    ///   - get: Fetches the gateway's answers that name a replica and the
+    ///     replicas' relayed attestation documents; nil fetches them over
+    ///     the network
     ///   - verifier: The verifier for a policy
     ///   - processSecret: The process's secret, which is used when
     ///     `userCacheSecret` is unset or empty
     convenience init(
         options: GatewayOptions,
-        get: (@Sendable (URL) async throws -> Data)?,
+        get: GatewaySelector.Get?,
         verifier: @escaping (Policy) throws -> any AttestationVerifier,
         processSecret: UserCacheSecret.ProcessSecret = UserCacheSecret.processSecret
-    ) async throws {
+    ) throws {
         let verificationCheck = options.verificationCheck
         let onVerificationAttempt = options.onVerificationAttempt
         let base = Self.directory(options.url ?? Self.defaultURL)
@@ -56,13 +63,11 @@ public final class GatewayHTTPClient: Sendable {
         guard base.scheme?.lowercased() == "https" else {
             throw TinfoilError.configuration("invalid gateway URL: the gateway URL must use HTTPS")
         }
-        guard let catalogURL = URL(string: joined(base, path: "catalog")) else {
-            throw TinfoilError.configuration("invalid gateway URL: cannot form the catalog URL under \(base.absoluteString)")
-        }
         let secret = try UserCacheSecret.resolve(explicit: options.userCacheSecret, process: processSecret)
+        let get = get ?? GatewaySelector.defaultGet
         // Attestation documents are relayed through the gateway, under the
         // URL that it is mounted at.
-        let relay = AttestationFetcher.relay(base, get: get ?? { try await DocumentFetcher().fetch($0) })
+        let relay = AttestationFetcher.relay(base, get: { try await get($0, [:]).body })
         let attestor = { (policy: Policy) throws -> Attestor in
             Attestor(verifier: try verifier(policy), verificationCheck: verificationCheck, fetchAttestation: relay)
         }
@@ -72,22 +77,18 @@ public final class GatewayHTTPClient: Sendable {
             }),
             attestor: attestor(options.policy)
         )
-        let source: @Sendable () async throws -> Catalog
+        let source: GatewayRouter.Source
         if let catalog = options.catalog {
-            source = { catalog() }
+            source = .catalog(catalog)
         } else {
-            let cache = CatalogCache(fetch: {
-                if let get {
-                    return try await GatewayCatalog.fetch(url: catalogURL, fetch: get)
-                }
-                return try await GatewayCatalog.fetch(url: catalogURL)
-            })
-            source = { try await cache.get() }
+            source = .gateway { caller, prefix, nonce, exclude in
+                try await GatewaySelector.select(at: base, for: caller, prefix: prefix, nonce: nonce, exclude: exclude, get: get)
+            }
         }
-        try await self.init(router: GatewayRouter(
+        self.init(router: GatewayRouter(
             baseURL: base,
             policy: policy,
-            catalog: source,
+            source: source,
             secret: secret,
             makeReplica: { replica, attestor in
                 let pin = GatewayCatalog.pin(replica.reference)
@@ -121,15 +122,15 @@ public final class GatewayHTTPClient: Sendable {
         return URL(string: url.absoluteString + "/") ?? url
     }
 
-    /// Reads the catalog through router before the client is handed out.
-    init(router: GatewayRouter) async throws {
-        _ = try await router.models()
+    init(router: GatewayRouter) {
         self.router = router
     }
 
-    /// Reads the catalog of the gateway at host, keeping only the models whose
-    /// replicas run a bare `tinfoilsh/` repository or `tinfoil-inference/`
-    /// project, without a tag or digest.
+    /// Reads the catalog of the gateway at host, from `https://{host}/catalog`,
+    /// keeping only the models whose replicas run a bare `tinfoilsh/`
+    /// repository or `tinfoil-inference/` project, without a tag or digest.
+    /// The client itself doesn't fetch it: pass it as the `catalog` option to
+    /// have the client select replicas among its hosts.
     public static func fetchCatalog(host: String) async throws -> Catalog {
         try await GatewayCatalog.fetch(host: host)
     }
@@ -141,15 +142,10 @@ public final class GatewayHTTPClient: Sendable {
     /// it, so name the API path in them, as in `v1/chat/completions`.
     public var baseURL: URL { router.baseURL }
 
-    /// The catalog's models that the client's policy serves, sorted, without
-    /// verifying replicas. A failed catalog refresh doesn't fail it; only the
-    /// first fetch can.
-    public func models() async throws -> [String] {
-        try await router.models()
-    }
-
     /// Returns the report of a verification that is valid now of a replica
-    /// serving model, verifying replicas only if needed.
+    /// serving model, verifying replicas only if needed. When the gateway
+    /// selects, the replica is one that it names for a caller without a
+    /// credential.
     @discardableResult
     public func ensureVerified(model: String) async throws -> VerificationReport {
         try await router.ensureVerified(model: model)
@@ -177,7 +173,8 @@ public final class GatewayHTTPClient: Sendable {
 
     /// One entry for each replica that the client has tried to verify and
     /// whose attempt has finished, failed replicas included, sorted by host,
-    /// without I/O. An entry's `current` follows the rule of
+    /// or by the label that the gateway names a replica by, without I/O. An
+    /// entry's `current` follows the rule of
     /// `EnclaveHTTPClient.currentVerification` for that replica: the report
     /// of the replica's verification while it is fresh and has not been
     /// discarded, and otherwise nil. Its `lastAttempt` holds the replica's
@@ -244,21 +241,23 @@ public struct GatewayOptions: Sendable {
     /// The gateway's URL, which requests are sent to; nil selects Tinfoil's
     /// gateway, `https://inference-gateway.tinfoil.sh/`. It is the gateway's
     /// origin, or the URL that the gateway is mounted under, not the API
-    /// path: the catalog (`{url}/catalog`), the attestation relay
-    /// (`{url}/.well-known/tinfoil-attestation`) and an `OpenAIClient`'s API
-    /// path join under it, whether or not it ends with a slash. It must be
-    /// HTTPS, and is treated as a directory: a path without a trailing slash
-    /// gets one. Request paths join under it, so a URL with credentials, a
-    /// query or a fragment, even an empty one, is refused.
+    /// path: the request for a replica (`{url}/replica-attestation`), the
+    /// attestation relay (`{url}/.well-known/tinfoil-attestation`) and an
+    /// `OpenAIClient`'s API path join under it, whether or not it ends with
+    /// a slash. It must be HTTPS, and is treated as a directory: a path
+    /// without a trailing slash gets one. Request paths join under it, so a
+    /// URL with credentials, a query or a fragment, even an empty one, is
+    /// refused.
     public var url: URL?
     /// Pins models to `tinfoil-inference/` config registry projects, or,
     /// deprecated, to `tinfoilsh/` repositories, which a pinned model's
     /// replicas are verified against alone, never against the other
     /// namespace under the same name. A model without a pin is served only
-    /// from the `tinfoil-inference` config registry project that the catalog
-    /// names for it, which its replicas are verified against; a request for
-    /// any other model fails with `TinfoilError.configurationError` without
-    /// contacting a replica.
+    /// from the `tinfoil-inference` config registry project that the gateway,
+    /// or the catalog, names for it, which its replicas are verified against;
+    /// a request for any other model fails with
+    /// `TinfoilError.configurationError` before anything is verified or
+    /// sealed.
     public var modelPins: [String: ModelPin]
     /// The verification policy for models without a pin and for pins that
     /// set none; a pin's own policy replaces it entirely. It is checked when
@@ -285,10 +284,12 @@ public struct GatewayOptions: Sendable {
     /// included, with the replica's host and the attempt's report or error.
     /// It only observes. `VerificationCallback` describes when it runs.
     public var onVerificationAttempt: VerificationCallback?
-    /// Read on every request in place of the gateway's catalog. Nil fetches
-    /// the gateway's catalog when the client is created and refreshes it every
-    /// 10 seconds while the client is used; a failed refresh keeps the last
-    /// catalog that was fetched.
+    /// When set, read on every request: the client selects each request's
+    /// replica among the hosts that the catalog lists for the model, for
+    /// every credential, and never asks the gateway to select. With nil the
+    /// gateway selects: the client asks it for a replica, which comes with
+    /// its attestation document, when it knows none for a caller, and then
+    /// uses the replicas that the gateway names.
     public var catalog: (@Sendable () -> Catalog)?
 
     public init(

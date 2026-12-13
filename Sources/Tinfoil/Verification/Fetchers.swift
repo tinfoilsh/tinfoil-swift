@@ -415,7 +415,7 @@ func joined(_ base: URL, path: String) -> String {
     return root + "/" + path
 }
 
-private extension CharacterSet {
+extension CharacterSet {
     /// RFC 3986 unreserved characters, which a query value carries unescaped
     static let queryValueUnreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 }

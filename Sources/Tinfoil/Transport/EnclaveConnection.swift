@@ -333,6 +333,12 @@ final class EnclaveConnection: Sendable {
     /// and the result, however it was written, must be on its origin: HTTPS,
     /// or HTTP only when `baseURL` is.
     private func resolve(_ url: URL?) throws -> URL {
+        try Self.resolve(url, against: baseURL, for: "the verified enclave \(enclave)")
+    }
+
+    /// The URL to request of a client that sends to baseURL for destination,
+    /// as `resolve(_:)` describes.
+    static func resolve(_ url: URL?, against baseURL: URL, for destination: String) throws -> URL {
         guard let url else {
             throw TinfoilError.configuration("the request has no URL")
         }
@@ -358,7 +364,7 @@ final class EnclaveConnection: Sendable {
         let origin = URLHelpers.origin(from: baseURL.absoluteString)
         guard !origin.isEmpty, URLHelpers.origin(from: target.absoluteString) == origin else {
             throw TinfoilError.configuration(
-                "requests go only to \(origin) for the verified enclave \(enclave), not \(target.host ?? target.absoluteString)"
+                "requests go only to \(origin) for \(destination), not \(target.host ?? target.absoluteString)"
             )
         }
         return target

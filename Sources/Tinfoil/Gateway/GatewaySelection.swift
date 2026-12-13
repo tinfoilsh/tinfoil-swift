@@ -1,0 +1,156 @@
+import Foundation
+
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+/// A replica that the gateway selected for a caller: the label that the
+/// gateway names it by, what the gateway says to verify it against, and its
+/// attestation document for the nonce that the gateway was asked with. All
+/// of it is untrusted. A label stands where a catalog's host stands and is
+/// never resolved or connected to.
+struct GatewaySelection: Sendable {
+    let label: String
+    /// The model's project and repository, with the label as the one host
+    let entry: CatalogEntry
+    let document: Data
+}
+
+/// Who a gateway selects replicas for: the requests for one model under one
+/// `Authorization` header, since a gateway may serve two credentials from
+/// different replicas.
+struct GatewayCaller: Hashable, Sendable {
+    let model: String
+    /// The request's `Authorization` header, or empty without one
+    let authorization: String
+}
+
+/// The replicas that a gateway named for each caller and that verified,
+/// oldest first. A full table gives up one other caller's replicas for a new
+/// caller, and a caller's full list its oldest replica for a new one.
+struct GatewayCallerReplicas {
+    static let maximumCallers = 1024
+    static let maximumReplicas = 64
+
+    private(set) var known: [GatewayCaller: [GatewayRouter.Replica]] = [:]
+
+    func of(_ caller: GatewayCaller) -> [GatewayRouter.Replica] {
+        known[caller] ?? []
+    }
+
+    mutating func learn(_ replica: GatewayRouter.Replica, for caller: GatewayCaller) {
+        var replicas = of(caller)
+        guard !replicas.contains(replica) else {
+            return
+        }
+        if known[caller] == nil, known.count >= Self.maximumCallers, let other = known.keys.first {
+            known[other] = nil
+        }
+        if replicas.count >= Self.maximumReplicas {
+            replicas.removeFirst()
+        }
+        replicas.append(replica)
+        known[caller] = replicas
+    }
+
+    mutating func forget(_ replica: GatewayRouter.Replica, for caller: GatewayCaller) {
+        let rest = of(caller).filter { $0 != replica }
+        known[caller] = rest.isEmpty ? nil : rest
+    }
+}
+
+/// Asks a gateway to select a replica:
+/// `GET {gateway URL}/replica-attestation?nonce={hex}[&exclude={labels}]`.
+enum GatewaySelector {
+    static let path = "replica-attestation"
+    static let projectHeader = "X-Tinfoil-Project"
+    static let repoHeader = "X-Tinfoil-Repo"
+    static let credentialHeader = "Authorization"
+    static let nonceBytes = 32
+    private static let notFound = 404
+    /// What a host with an optional port is written with
+    private static let labelCharacters = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._:[]"
+    )
+
+    /// A GET of url with the given request headers, which returns the body
+    /// and the response of a `2xx` reply and throws for any other
+    typealias Get = @Sendable (_ url: URL, _ headers: [String: String]) async throws -> (body: Data, response: HTTPURLResponse)
+
+    /// The GET that fetches over the network, under the bounds of an
+    /// attestation fetch
+    static let defaultGet: Get = { url, headers in
+        try await DocumentFetcher().fetchResponse(url, headers: headers)
+    }
+
+    /// `{base}/replica-attestation?nonce={hex}[&exclude={labels}]`
+    static func url(_ base: URL, nonce: Data, exclude: [String]) throws -> URL {
+        guard nonce.count == nonceBytes else {
+            throw TinfoilError.configuration("nonce must be \(nonceBytes) bytes, got \(nonce.count)")
+        }
+        var query = "nonce=" + nonce.map { String(format: "%02x", $0) }.joined()
+        if !exclude.isEmpty {
+            let escaped = exclude.compactMap { $0.addingPercentEncoding(withAllowedCharacters: .queryValueUnreserved) }
+            guard escaped.count == exclude.count else {
+                throw TinfoilError.configuration("cannot encode the excluded replicas \(exclude)")
+            }
+            query += "&exclude=" + escaped.joined(separator: ",")
+        }
+        guard let url = URL(string: joined(base, path: path) + "?" + query) else {
+            throw TinfoilError.configuration("cannot form a replica attestation URL under \(base.absoluteString)")
+        }
+        return url
+    }
+
+    /// Asks the gateway at base for a replica for caller's request with
+    /// prefix, leaving out the replicas labeled in exclude, and returns its
+    /// answer for nonce. The request carries the model, and the credential
+    /// and the cache prefix when the caller's request has them, since the
+    /// gateway selects as it routes a request with these headers. A model
+    /// that the gateway does not serve is a configuration error, and any
+    /// other failure a network error, except the caller's cancellation.
+    static func select(
+        at base: URL,
+        for caller: GatewayCaller,
+        prefix: String,
+        nonce: Data,
+        exclude: [String],
+        get: Get
+    ) async throws -> GatewaySelection {
+        var headers = [GatewayRequest.modelHeader: caller.model]
+        if !caller.authorization.isEmpty {
+            headers[credentialHeader] = caller.authorization
+        }
+        if !prefix.isEmpty {
+            headers[GatewayRequest.cachePrefixHeader] = prefix
+        }
+        let answer: (body: Data, response: HTTPURLResponse)
+        do {
+            answer = try await get(url(base, nonce: nonce, exclude: exclude), headers)
+        } catch TinfoilError.networkError(let failure) where failure.status == notFound {
+            throw TinfoilError.configuration("model \"\(caller.model)\" is not served by the gateway")
+        }
+        guard let label = answer.response.value(forHTTPHeaderField: GatewayRequest.sealHeader), !label.isEmpty else {
+            throw TinfoilError.network("the gateway's answer names no replica: missing \(GatewayRequest.sealHeader) header")
+        }
+        guard isLabel(label) else {
+            throw TinfoilError.network("the gateway named a replica by an invalid label \"\(quotedRouterHost(label))\"")
+        }
+        return GatewaySelection(
+            label: label,
+            entry: CatalogEntry(
+                repo: answer.response.value(forHTTPHeaderField: repoHeader) ?? "",
+                project: answer.response.value(forHTTPHeaderField: projectHeader) ?? "",
+                hosts: [label]
+            ),
+            document: answer.body
+        )
+    }
+
+    /// Whether label is written as a host with an optional port. Foundation
+    /// folds a repeated header into one comma-separated value, which is not
+    /// one, so an answer that names two replicas is refused too.
+    static func isLabel(_ label: String) -> Bool {
+        label.unicodeScalars.allSatisfy(labelCharacters.contains) && GatewayCatalog.isAuthority(label)
+    }
+}

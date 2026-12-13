@@ -54,8 +54,7 @@ extension GatewayHTTPClient: AttestedHTTPClient {
 ///
 /// Over a `GatewayHTTPClient`, only requests that name a model can be
 /// routed, so requests without one, such as `models()`, listing assistants,
-/// or the files endpoints, fail with `TinfoilError.configurationError`; for
-/// the models that the gateway serves, use `GatewayHTTPClient.models()`.
+/// or the files endpoints, fail with `TinfoilError.configurationError`.
 public final class OpenAIClient: OpenAICompatibleClient, Sendable {
     public let openAI: OpenAI
     /// The attested client that requests go through. Cast it to its concrete

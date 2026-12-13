@@ -63,6 +63,10 @@ final class GatewayRouterTests: XCTestCase {
             try await usableVerification()
         }
 
+        func verify(document: Data, nonce: Data) async throws -> VerificationReport {
+            try await usableVerification()
+        }
+
         var currentVerification: VerificationReport? {
             get async {
                 lock.withLock { _current.flatMap { Date() < $0.freshnessExpiresAt ? $0 : nil } }
@@ -126,10 +130,10 @@ final class GatewayRouterTests: XCTestCase {
             try GatewayRouter(
                 baseURL: GatewayRouterTests.base,
                 policy: GatewayPolicy(pins: pins, attestor: attestor),
-                catalog: {
+                source: .catalog({
                     self.lock.withLock { self._catalogReads += 1 }
                     return self.catalog
-                },
+                }),
                 secret: secret,
                 makeReplica: { replica, attestor in
                     let fake = FakeReplica(replica, fails: self.failing.contains(replica.host), respond: self.respond) { host in
@@ -354,20 +358,22 @@ final class GatewayRouterTests: XCTestCase {
 
     // MARK: - Policy
 
-    func testModelsListsWhatThePolicyServes() async throws {
-        let harness = Harness()
-        harness.catalog["tagged"] = CatalogEntry(repo: "tinfoilsh/x@v1", hosts: ["t.example"])
-        harness.catalog["foreign"] = CatalogEntry(repo: "someone/x", hosts: ["f.example"])
-        harness.catalog["empty"] = CatalogEntry(repo: "tinfoilsh/x", hosts: [])
-        harness.catalog["malformed"] = CatalogEntry(repo: "tinfoilsh/", hosts: ["x.example"])
-        harness.catalog["project"] = CatalogEntry(project: "tinfoil-inference/x", hosts: ["p.example"])
-        harness.catalog["revision"] = CatalogEntry(project: "tinfoil-inference/x@v1", hosts: ["r.example"])
-        let all = try await harness.router().models()
-        XCTAssertEqual(all, ["m", "other", "project"], "Only usable entries that have pins or a project are listed.")
-        let pinned = try await harness.router(pins: ["m": ("tinfoilsh/model-repo@v1", nil)]).models()
-        XCTAssertEqual(pinned, ["m", "project"])
-        let unpinned = try await harness.router(pins: [:]).models()
-        XCTAssertEqual(unpinned, ["project"])
+    func testThePolicyServesOnlyUsableEntries() throws {
+        var catalog = Harness().catalog
+        catalog["tagged"] = CatalogEntry(repo: "tinfoilsh/x@v1", hosts: ["t.example"])
+        catalog["foreign"] = CatalogEntry(repo: "someone/x", hosts: ["f.example"])
+        catalog["empty"] = CatalogEntry(repo: "tinfoilsh/x", hosts: [])
+        catalog["malformed"] = CatalogEntry(repo: "tinfoilsh/", hosts: ["x.example"])
+        catalog["project"] = CatalogEntry(project: "tinfoil-inference/x", hosts: ["p.example"])
+        catalog["revision"] = CatalogEntry(project: "tinfoil-inference/x@v1", hosts: ["r.example"])
+        // The catalog's models that a policy with pins resolves
+        func served(_ pins: [String: (reference: String, attestor: Attestor?)]) throws -> [String] {
+            let policy = try GatewayPolicy(pins: pins, attestor: Attestor(verifier: FakeVerifier()))
+            return catalog.keys.filter { (try? policy.resolve($0, in: catalog)) != nil }.sorted()
+        }
+        XCTAssertEqual(try served(Harness.pins), ["m", "other", "project"], "Only usable entries that have pins or a project are served.")
+        XCTAssertEqual(try served(["m": ("tinfoilsh/model-repo@v1", nil)]), ["m", "project"])
+        XCTAssertEqual(try served([:]), ["project"])
     }
 
     func testAPinnedModelIsVerifiedAgainstItsPin() async throws {
@@ -439,8 +445,6 @@ final class GatewayRouterTests: XCTestCase {
         harness.catalog["p"] = CatalogEntry(repo: "tinfoilsh/p", project: "tinfoil-inference/p", hosts: ["p.example"])
         harness.catalog["r"] = CatalogEntry(repo: "tinfoilsh/r", hosts: ["r.example"])
         let router = try harness.router(pins: ["p": ("tinfoil-inference/p@v3", nil), "r": ("tinfoil-inference/r", nil)])
-        let models = try await router.models()
-        XCTAssertEqual(models, ["p"], "A project pin whose entry names only a repository is not served.")
         _ = try await router.open(chat("p"))
         XCTAssertEqual(harness.replicas.map(\.replica), [GatewayRouter.Replica(host: "p.example", reference: "tinfoil-inference/p@v3", pinnedModel: "p")])
         await assertError({
@@ -524,8 +528,6 @@ final class GatewayRouterTests: XCTestCase {
         let harness = Harness()
         let router = try harness.router()
         harness.catalog["added"] = CatalogEntry(repo: "tinfoilsh/added", hosts: ["n.example"])
-        let models = try await router.models()
-        XCTAssertEqual(models, ["m", "other"])
         let unpinned = { (error: TinfoilError) -> Bool in
             if case .configurationError = error {
                 return error.message == #"model "added" is not pinned and has no valid bare tinfoil-inference/ project with replicas in the gateway catalog"#
@@ -572,94 +574,15 @@ final class GatewayRouterTests: XCTestCase {
         XCTAssertTrue(harness.replicas.allSatisfy(\.closed))
         let closed = { (error: TinfoilError) in error.message == "the client is closed" }
         await assertError(closed) { try await router.open(self.chat(prefix: "m")) }
-        await assertError(closed) { try await router.models() }
         await assertError(closed) { try await router.ensureVerified(model: "m") }
+        await assertError(closed) { try await router.reverify(model: "m") }
         XCTAssertEqual(harness.catalogReads, reads)
         XCTAssertEqual(harness.sealedTo.count, 1)
     }
 }
 
-/// The catalog cache and fetch.
+/// The catalog fetch.
 final class GatewayCatalogTests: XCTestCase {
-    final class Clock: @unchecked Sendable {
-        private let lock = NSLock()
-        private var _now = ContinuousClock.now
-        var now: ContinuousClock.Instant { lock.withLock { _now } }
-        func advance(_ duration: Duration) { lock.withLock { _now += duration } }
-    }
-
-    final class Source: @unchecked Sendable {
-        private let lock = NSLock()
-        private var _fetches = 0
-        var fail = false
-        var model = "first"
-        var fetches: Int { lock.withLock { _fetches } }
-
-        func fetch() throws -> Catalog {
-            let (fail, model) = lock.withLock { () -> (Bool, String) in
-                _fetches += 1
-                return (self.fail, self.model)
-            }
-            if fail {
-                throw TinfoilError.network("catalog unavailable")
-            }
-            return [model: CatalogEntry(repo: "tinfoilsh/r", hosts: ["h"])]
-        }
-    }
-
-    func testTheFirstFetchIsAwaitedAndAFailureRetried() async throws {
-        let source = Source()
-        source.fail = true
-        let cache = CatalogCache(fetch: { try source.fetch() })
-        do {
-            _ = try await cache.get()
-            XCTFail("expected the failure")
-        } catch {}
-        source.fail = false
-        let catalog = try await cache.get()
-        XCTAssertEqual(Array(catalog.keys), ["first"])
-        XCTAssertEqual(source.fetches, 2)
-    }
-
-    func testARefreshRunsBehindTheCachedCatalog() async throws {
-        let source = Source()
-        let clock = Clock()
-        let cache = CatalogCache(fetch: { try source.fetch() }, now: { clock.now })
-        _ = try await cache.get()
-        _ = try await cache.get()
-        XCTAssertEqual(source.fetches, 1, "Within the interval the catalog is reused.")
-
-        source.model = "second"
-        clock.advance(.seconds(11))
-        let stale = try await cache.get()
-        XCTAssertEqual(Array(stale.keys), ["first"], "A refresh doesn't hold up the caller.")
-        try await eventually { try await cache.get().keys.first == "second" }
-        XCTAssertEqual(source.fetches, 2)
-
-        source.fail = true
-        clock.advance(.seconds(11))
-        _ = try await cache.get()
-        try await eventually { source.fetches == 3 }
-        // Whether or not the failed refresh has finished, the cache returns
-        // the last catalog and starts no other refresh within the interval.
-        let kept = try await cache.get()
-        XCTAssertEqual(Array(kept.keys), ["second"], "A failed refresh keeps the last catalog.")
-        XCTAssertEqual(source.fetches, 3)
-    }
-
-    /// Waits, with a generous deadline, for a refresh that runs behind the
-    /// cache to have the effect `condition` checks.
-    private func eventually(_ condition: () async throws -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
-        while ContinuousClock.now < deadline {
-            if try await condition() {
-                return
-            }
-            try await Task.sleep(nanoseconds: 1_000_000)
-        }
-        XCTFail("timed out waiting for the refresh", file: file, line: line)
-    }
-
     func testFetchRefusesAHostThatIsNotAnAuthority() async {
         for host in ["", "gw.example/x", "user@gw.example", "gw.example?q", "gw.example#f", "https://gw.example"] {
             do {

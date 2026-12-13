@@ -243,12 +243,12 @@ final class VerificationReportTests: XCTestCase {
         let router = GatewayRouter(
             baseURL: base,
             policy: try GatewayPolicy(pins: ["m1": ("tinfoilsh/model-repo", nil), "m2": ("tinfoilsh/model-repo", nil)], attestor: attestor),
-            catalog: {
+            source: .catalog({
                 [
                     "m1": CatalogEntry(repo: "tinfoilsh/model-repo", hosts: ["a.example"]),
                     "m2": CatalogEntry(repo: "tinfoilsh/model-repo", hosts: ["b.example"]),
                 ]
-            },
+            }),
             secret: "",
             makeReplica: { replica, attestor in
                 try EnclaveConnection(
