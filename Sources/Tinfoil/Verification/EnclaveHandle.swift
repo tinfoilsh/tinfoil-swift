@@ -7,7 +7,8 @@ import Foundation
 ///
 /// Each `reverify()` is one run. A run fetches the enclave's attestation
 /// document and has the TinfoilGo verifier check it, retrying a failed
-/// attempt once. Every attempt, retried or final, becomes
+/// attempt once; a run of `verify(document:nonce:)` checks the document that
+/// it is given, once. Every attempt, retried or final, becomes
 /// `lastVerificationAttempt` as soon as its outcome is decided, and is
 /// reported to `onVerificationAttempt` once the run is done, outside the
 /// actor. A run that fails attestation withdraws the verification that it was
@@ -104,6 +105,31 @@ actor EnclaveHandle {
     /// `ensureVerified()` verifies again. A run that fails in any other way,
     /// such as with a network error, keeps it.
     func reverify() async throws -> VerificationReport {
+        try await run {
+            try await self.attestor.attest(
+                host: self.enclave,
+                relay: self.attestationRelay,
+                pin: self.pin,
+                retried: { await self.noteRetried($0) }
+            )
+        }
+    }
+
+    /// Verifies the enclave from document, its attestation document for
+    /// nonce, which the caller obtained, as a gateway's answer that names a
+    /// replica carries it. It is one run of one attempt, kept and reported
+    /// as a run of `reverify()` is. A call made while a verification runs
+    /// shares that verification and gets its outcome, not the verification
+    /// of document.
+    func verify(document: Data, nonce: Data) async throws -> VerificationReport {
+        try await run {
+            try self.attestor.attest(document: document, nonce: nonce, host: self.enclave, pin: self.pin)
+        }
+    }
+
+    /// Starts a run that gets its report from attest, or joins the run in
+    /// progress, and returns the run's outcome.
+    private func run(_ attest: @escaping @Sendable () async throws -> VerificationReport) async throws -> VerificationReport {
         try checkOpen()
         let task: Task<VerificationReport, Error>
         if let inFlight {
@@ -114,12 +140,7 @@ actor EnclaveHandle {
             task = Task {
                 let outcome: Result<VerificationReport, Error>
                 do {
-                    let report = try await self.attestor.attest(
-                        host: self.enclave,
-                        relay: self.attestationRelay,
-                        pin: self.pin,
-                        retried: { await self.noteRetried($0) }
-                    )
+                    let report = try await attest()
                     // A document without the key that the transport binds to
                     // can't carry requests, so the attempt fails.
                     if self.requiresHPKEKey {
