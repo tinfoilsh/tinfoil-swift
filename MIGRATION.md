@@ -220,7 +220,7 @@ least one, are still checked before any network I/O.
 | `Verifier(embeddedReferences: .init(runtime: r, platform: p))` | `Policy(artifacts: .embedded(runtime: r, platform: p))` |
 | `ModelPin(repo: r, verifier: v)` | `ModelPin(repo: r, policy: p)` |
 | `GatewayHTTPClient(baseURL: u)`, `GatewayHTTPClient.defaultBaseURL` | `GatewayHTTPClient(options: .init(url: u))`, `GatewayHTTPClient.defaultURL`. The URL is the gateway's origin, or the URL that it is mounted under, without the API path: `https://inference-gateway.tinfoil.sh/v1/` becomes `https://inference-gateway.tinfoil.sh/`, and the OpenAI client adds the API path under it |
-| the gateway's catalog and attestation relay at the URL's origin | under the URL's path: `{url}/catalog` and `{url}/.well-known/tinfoil-attestation` |
+| the gateway's catalog and attestation relay at the URL's origin | under the URL's path: `{url}/replica-attestation`, which replaces the catalog, and `{url}/.well-known/tinfoil-attestation` |
 | a gateway client's relative request URL, such as `chat/completions`, resolved under `/v1/` | resolved under the gateway's URL: write `v1/chat/completions` |
 | `transportMode: .tls` | `transport: .tls`, or unset |
 | `transportMode: .ehbp` | `transport: .ehbp()` |
@@ -298,17 +298,17 @@ a client hands out names the host that the client contacted, as
 
 A gateway client serves the models that it has pins for, and a model
 without a pin only from the `tinfoil-inference` config registry project that
-the catalog names for it, which must be a bare `tinfoil-inference/<name>`,
-without a tag, revision or digest; `models()` lists only those. A request or
-`ensureVerified(model:)` for any other model, including one that a catalog
-refresh adds later, fails with `TinfoilError.configurationError` and
-contacts no replica; a model that the catalog lists without a pin is no
-longer verified against the catalog's repository.
+the gateway, or a catalog, names for it, which must be a bare
+`tinfoil-inference/<name>`, without a tag, revision or digest. A request or
+`ensureVerified(model:)` for any other model, including one that the gateway
+starts to serve later, fails with `TinfoilError.configurationError` before
+anything is verified or sealed; a model without a pin is no longer verified
+against the repository that is named for it.
 
 | 0.9.0-rc.6 | now |
 |---|---|
 | `GatewayOptions(modelPins: pins, pinnedModelsOnly: true)` | `GatewayOptions(modelPins: pins)`; `pinnedModelsOnly` is gone |
-| `GatewayOptions()` with no pins, serving every model in the catalog | `GatewayOptions()` serves the models whose catalog entry names a bare `tinfoil-inference/<name>` project, without a tag, revision or digest; pin any other model to serve it: `GatewayOptions(modelPins: ["model": ModelPin(project: "tinfoil-inference/model@v2")])` |
+| `GatewayOptions()` with no pins, serving every model in the catalog | `GatewayOptions()` serves the models for which the gateway, or a catalog, names a bare `tinfoil-inference/<name>` project, without a tag, revision or digest; pin any other model to serve it: `GatewayOptions(modelPins: ["model": ModelPin(project: "tinfoil-inference/model@v2")])` |
 | `ReplicaVerification.pinnedModel` of `""` for an unpinned model | always the model's name |
 
 After 0.9.0, a pinned model's replicas are verified against the pinned
@@ -336,13 +336,32 @@ collateral of the same name either.
 | `ModelPin(repo: "tinfoilsh/model", policy: p)` | `ModelPin(project: "tinfoil-inference/model", policy: p)` |
 | `pin.repo` | `pin.project`, which is empty for a repository pin |
 
-A project pin needs a catalog entry that names the pin's bare project: when
-the entry names none, a request fails with
+A project pin needs the gateway, or a catalog, to name the pin's bare project
+for the model: when it names none, a request fails with
 `TinfoilError.configurationError`, and when it names another project, with
-`TinfoilError.attestationError`, in both cases before any replica is
-contacted. A pin whose project is outside `tinfoil-inference/`, or whose
+`TinfoilError.attestationError`, in both cases before anything is verified
+or sealed. A pin whose project is outside `tinfoil-inference/`, or whose
 reference is malformed, fails the client's creation with
-`TinfoilError.configurationError` before any network I/O.
+`TinfoilError.configurationError`.
+
+### Gateway replica selection (after 0.9.0)
+
+A gateway client no longer fetches the gateway's catalog. Creating one does
+no network I/O, so the initializer is no longer `async`, and an unreachable
+gateway fails a model's first request instead. The gateway selects a
+caller's first replica of a model, a caller being the model together with
+the request's `Authorization` header: the client asks it for a replica when
+it knows none, at `{url}/replica-attestation`, verifies the attestation
+document that comes with the answer under its own policy before it seals
+anything, and then seals to the replicas that the gateway names for that
+caller. A replica is named by a label, which `ReplicaVerification.host`
+holds and which is not a host to connect to.
+
+| 0.9.0 | now |
+|---|---|
+| `try await GatewayHTTPClient(options: o)` | `try GatewayHTTPClient(options: o)` |
+| `gateway.models()` | gone. `GET v1/models` through `data(for:)`, or `OpenAIClient.models()`, is answered by the gateway itself: the request is not sealed and the list is not attested, and whether it lists a model changes nothing in how a request for the model is served |
+| `GatewayOptions(catalog: nil)`, fetching the gateway's catalog and refreshing it | the gateway selects replicas. To select among a catalog's hosts as before, pass one: `GatewayOptions(catalog: { catalog })`, with a catalog from `GatewayHTTPClient.fetchCatalog(host:)` |
 
 ## Prompt cache
 
