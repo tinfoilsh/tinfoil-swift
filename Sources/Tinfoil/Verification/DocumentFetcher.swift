@@ -39,13 +39,22 @@ struct DocumentFetcher: Sendable {
     }
 
     /// Fetches url as `fetch` does, and also returns the successful response,
-    /// whose headers a router attestation fetch reads.
-    func fetchResponse(_ url: URL, allowingLoopbackHTTP: Bool = false) async throws -> (body: Data, response: HTTPURLResponse) {
+    /// whose headers a router attestation fetch reads. The request carries
+    /// headers besides the SDK's own; an `Authorization` among them is not
+    /// sent on to another origin that a redirect names.
+    func fetchResponse(
+        _ url: URL,
+        headers: [String: String] = [:],
+        allowingLoopbackHTTP: Bool = false
+    ) async throws -> (body: Data, response: HTTPURLResponse) {
         let loopbackHTTP = allowingLoopbackHTTP && url.scheme?.lowercased() == "http" && URLHelpers.hasLoopbackHost(url)
         guard url.scheme?.lowercased() == "https" || loopbackHTTP else {
             throw TinfoilError.configuration("attestation must be fetched over HTTPS, not \(url.absoluteString)")
         }
         var request = URLRequest(url: url)
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
         request.setValue(TinfoilConstants.sdkName, forHTTPHeaderField: Self.sdkNameHeader)
         request.setValue(TinfoilConstants.sdkVersion, forHTTPHeaderField: Self.sdkVersionHeader)
 
@@ -54,7 +63,10 @@ struct DocumentFetcher: Sendable {
         configuration.timeoutIntervalForResource = timeout
         configuration.urlCache = nil
         configuration.httpShouldSetCookies = false
-        let redirects = RedirectPolicy(maximumRedirects: Self.maximumRedirects)
+        let redirects = RedirectPolicy(
+            maximumRedirects: Self.maximumRedirects,
+            origin: URLHelpers.origin(from: url.absoluteString)
+        )
         let session = URLSession(configuration: configuration, delegate: redirects, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
@@ -104,15 +116,22 @@ struct DocumentFetcher: Sendable {
 }
 
 /// Follows HTTPS redirects up to a limit and refuses any other, recording why
-/// so the fetch can report it instead of the redirect response.
+/// so the fetch can report it instead of the redirect response. A redirect
+/// that leaves the origin of the fetch is followed without the request's
+/// `Authorization` header.
 private final class RedirectPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private static let credentialHeader = "Authorization"
+
     private let maximumRedirects: Int
+    /// The origin that the fetch was sent to
+    private let origin: String
     private let lock = NSLock()
     private var followed = 0
     private var _refusal: String?
 
-    init(maximumRedirects: Int) {
+    init(maximumRedirects: Int, origin: String) {
         self.maximumRedirects = maximumRedirects
+        self.origin = origin
     }
 
     var refusal: String? {
@@ -138,6 +157,10 @@ private final class RedirectPolicy: NSObject, URLSessionTaskDelegate, @unchecked
         }
         let refused = _refusal != nil
         lock.unlock()
-        completionHandler(refused ? nil : request)
+        var next = request
+        if request.url.map({ URLHelpers.origin(from: $0.absoluteString) }) != origin {
+            next.setValue(nil, forHTTPHeaderField: Self.credentialHeader)
+        }
+        completionHandler(refused ? nil : next)
     }
 }

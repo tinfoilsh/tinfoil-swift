@@ -47,6 +47,38 @@ final class AttestationFetcherTests: XCTestCase {
         XCTAssertEqual(request.value(forHTTPHeaderField: "Tinfoil-SDK-Version"), TinfoilConstants.sdkVersion)
     }
 
+    func testSendsTheHeadersThatItIsGivenBesidesItsOwn() async throws {
+        StubURLProtocol.serve { _ in .headed(status: 200, headers: ["X-Tinfoil-Seal": "label"], body: Data("document".utf8)) }
+
+        let (body, response) = try await fetcher().fetchResponse(documentURL, headers: ["Authorization": "Bearer key", "X-Tinfoil-Model": "m"])
+
+        XCTAssertEqual(body, Data("document".utf8))
+        XCTAssertEqual(response.value(forHTTPHeaderField: "X-Tinfoil-Seal"), "label")
+        let request = try XCTUnwrap(StubURLProtocol.requests.first)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer key")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Tinfoil-Model"), "m")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Tinfoil-SDK"), TinfoilConstants.sdkName)
+    }
+
+    /// A credential is the origin's that the fetch was sent to: a redirect
+    /// to another origin is followed without it.
+    func testACredentialDoesNotFollowARedirectToAnotherOrigin() async throws {
+        for elsewhere in ["https://elsewhere.example/moved", "https://enclave.example:8443/moved"] {
+            let moved = URL(string: elsewhere)!
+            StubURLProtocol.serve { request in
+                request.url == moved ? .response(status: 200, body: Data("document".utf8)) : .redirect(to: moved)
+            }
+
+            _ = try await fetcher().fetchResponse(documentURL, headers: ["Authorization": "Bearer key", "X-Tinfoil-Model": "m"])
+
+            let requests = StubURLProtocol.requests
+            XCTAssertEqual(requests.map(\.url), [documentURL, moved])
+            XCTAssertEqual(requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer key")
+            XCTAssertNil(requests.last?.value(forHTTPHeaderField: "Authorization"), "The credential is not sent to \(elsewhere).")
+            XCTAssertEqual(requests.last?.value(forHTTPHeaderField: "X-Tinfoil-Model"), "m")
+        }
+    }
+
     func testRefusesPlainHTTPBeforeSending() async {
         StubURLProtocol.serve { _ in .response(status: 200, body: Data()) }
 
