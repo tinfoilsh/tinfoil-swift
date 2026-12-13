@@ -489,6 +489,99 @@ final class GatewayClientTests: XCTestCase {
         await client.close()
     }
 
+    // MARK: - Model list
+
+    private static let mount = URL(string: "https://gw.example/mount/")!
+    private static let modelList = Data(#"{"object":"list","data":[{"id":"m","object":"model","created":1,"owned_by":"tinfoil"}]}"#.utf8)
+
+    /// A client whose model list requests are served by `StubURLProtocol`,
+    /// and that fails the test if it asks the gateway for a replica or a
+    /// document.
+    private func listingGateway(file: StaticString = #filePath, line: UInt = #line) throws -> GatewayHTTPClient {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        return try GatewayHTTPClient(
+            options: .init(url: Self.mount, userCacheSecret: "test-secret"),
+            get: { url, _ in
+                XCTFail("fetched \(url) for a model list", file: file, line: line)
+                throw TinfoilError.network("no replica in this test")
+            },
+            configuration: configuration,
+            verifier: { _ in FakeVerifier() }
+        )
+    }
+
+    /// A request for the model list is sent to the gateway as it is, under
+    /// any API path, and the gateway's answer is returned unchanged.
+    func testTheModelListIsTheGatewaysAnswer() async throws {
+        StubURLProtocol.serve { _ in .headed(status: 200, headers: ["Content-Type": "application/json"], body: Self.modelList) }
+        let client = try listingGateway()
+        for path in ["v1/models", "openai/v1/models?limit=2"] {
+            var request = URLRequest(url: URL(string: path, relativeTo: client.baseURL)!)
+            request.setValue("Bearer key", forHTTPHeaderField: "Authorization")
+            let (data, response) = try await client.data(for: request)
+            XCTAssertEqual(response.statusCode, 200)
+            XCTAssertEqual(data, Self.modelList)
+        }
+        let sent = StubURLProtocol.requests
+        XCTAssertEqual(sent.map(\.url?.absoluteString), ["https://gw.example/mount/v1/models", "https://gw.example/mount/openai/v1/models?limit=2"])
+        for request in sent {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer key")
+            let names = Set((request.allHTTPHeaderFields ?? [:]).keys.map { $0.lowercased() })
+            XCTAssertTrue(names.allSatisfy { !$0.hasPrefix("x-tinfoil-") && !$0.hasPrefix("ehbp-") }, "Nothing is routed or sealed: \(names)")
+        }
+        let replicas = await client.replicas
+        XCTAssertTrue(replicas.isEmpty, "No replica is selected or verified.")
+        await client.close()
+    }
+
+    /// An `OpenAIClient` lists the gateway's models through the same request.
+    func testAnOpenAIClientListsTheGatewaysModels() async throws {
+        StubURLProtocol.serve { _ in .headed(status: 200, headers: ["Content-Type": "application/json"], body: Self.modelList) }
+        let client = try listingGateway()
+        let models = try await OpenAIClient(httpClient: client, apiKey: "key").models()
+        XCTAssertEqual(models.data.map(\.id), ["m"])
+        let sent = try XCTUnwrap(StubURLProtocol.requests.first)
+        XCTAssertEqual(StubURLProtocol.requests.count, 1)
+        XCTAssertEqual(sent.url?.absoluteString, "https://gw.example/mount/v1/models")
+        XCTAssertEqual(sent.value(forHTTPHeaderField: "Authorization"), "Bearer key")
+        await client.close()
+    }
+
+    /// A request for the model list is not sealed, so the client's origin
+    /// binding alone keeps it, and the credential that it carries, on the
+    /// gateway: a redirect to plain HTTP or to another origin is refused
+    /// before it is followed.
+    func testAModelListRequestIsNotFollowedOffTheGateway() async throws {
+        let list = URL(string: "v1/models", relativeTo: Self.mount)!.absoluteURL
+        for location in ["http://gw.example/mount/v1/models", "https://elsewhere.example/v1/models", "https://gw.example:8443/mount/v1/models"] {
+            StubURLProtocol.serve { request in
+                request.url == list ? .redirect(to: URL(string: location)!) : .response(status: 200, body: Self.modelList)
+            }
+            let client = try listingGateway()
+            var request = URLRequest(url: list)
+            request.setValue("Bearer key", forHTTPHeaderField: "Authorization")
+            do {
+                _ = try await client.data(for: request)
+                XCTFail("the redirect to \(location) should be refused")
+            } catch TinfoilError.configurationError(let failure) {
+                XCTAssertTrue(failure.message.hasPrefix("refusing redirect to \(location)"), failure.message)
+            }
+            XCTAssertEqual(StubURLProtocol.requests.map(\.url), [list], "The redirect to \(location) is not followed.")
+            await client.close()
+        }
+
+        let moved = URL(string: "v2/models", relativeTo: Self.mount)!.absoluteURL
+        StubURLProtocol.serve { request in
+            request.url == list ? .redirect(to: moved) : .response(status: 200, body: Self.modelList)
+        }
+        let client = try listingGateway()
+        let (data, _) = try await client.data(for: URLRequest(url: list))
+        XCTAssertEqual(data, Self.modelList, "A redirect within the gateway's origin is followed.")
+        XCTAssertEqual(StubURLProtocol.requests.map(\.url), [list, moved])
+        await client.close()
+    }
+
     // MARK: - Live
 
     /// One snapshot of the live gateway's catalog. A test pins the models

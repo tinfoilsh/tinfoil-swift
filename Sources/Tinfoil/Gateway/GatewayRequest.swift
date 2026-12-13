@@ -14,6 +14,8 @@ enum GatewayRequest {
     static let sealHeader = "X-Tinfoil-Seal"
     static let cacheSaltField = "cache_salt"
     static let maximumMultipartBytes = 64 << 20
+    /// What the path of a request for the model list ends with
+    static let modelsSuffix = "/models"
 
     // The salt and the cache-prefix key are derived from the secret and the
     // API key under these labels, as every SDK derives them.
@@ -73,6 +75,19 @@ enum GatewayRequest {
             }
         }
         return prepared
+    }
+
+    /// Whether request asks for the model list: a GET without a body whose
+    /// path ends with `/models`. It names no model to select a replica of
+    /// and has nothing to seal, and the gateway answers it itself.
+    static func listsModels(_ request: URLRequest) -> Bool {
+        guard (request.httpMethod ?? "GET").uppercased() == "GET",
+              request.httpBody?.isEmpty ?? true, request.httpBodyStream == nil,
+              let url = request.url
+        else {
+            return false
+        }
+        return url.path(percentEncoded: false).hasSuffix(modelsSuffix)
     }
 
     /// Refuses a body that repeats a member the client reads. A server may

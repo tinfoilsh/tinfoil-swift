@@ -98,6 +98,7 @@ final class GatewayRouterTests: XCTestCase {
         private let lock = NSLock()
         private var _replicas: [FakeReplica] = []
         private var _catalogReads = 0
+        private var _forwarded: [URLRequest] = []
         private var _sealedTo: [String] = []
         private var _attestors: [Attestor] = []
         var failing: Set<String> = []
@@ -112,9 +113,14 @@ final class GatewayRouterTests: XCTestCase {
         /// `replicas`
         var attestors: [Attestor] { lock.withLock { _attestors } }
         var catalogReads: Int { lock.withLock { _catalogReads } }
+        /// The requests that were sent to the gateway as they were
+        var forwarded: [URLRequest] { lock.withLock { _forwarded } }
 
         /// Hosts that a request was sealed to, in the order of the sends
         var sealedTo: [String] { lock.withLock { _sealedTo } }
+
+        /// What the stand-in gateway answers a request for the model list
+        static let modelList = #"{"object":"list","data":[]}"#
 
         /// Pins for the two models that the default catalog lists
         static let pins: [String: (reference: String, attestor: Attestor?)] = [
@@ -134,6 +140,14 @@ final class GatewayRouterTests: XCTestCase {
                     self.lock.withLock { self._catalogReads += 1 }
                     return self.catalog
                 }),
+                forward: { request in
+                    self.lock.withLock { self._forwarded.append(request) }
+                    return RecoverableResponse(
+                        response: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!,
+                        recoveryToken: nil,
+                        body: AsyncThrowingStream { $0.yield(Data(Harness.modelList.utf8)); $0.finish() }
+                    )
+                },
                 secret: secret,
                 makeReplica: { replica, attestor in
                     let fake = FakeReplica(replica, fails: self.failing.contains(replica.host), respond: self.respond) { host in
@@ -356,6 +370,62 @@ final class GatewayRouterTests: XCTestCase {
         XCTAssertTrue(harness.sealedTo.isEmpty, "Verifying sends nothing.")
     }
 
+    // MARK: - Model list
+
+    private func modelList(_ path: String = "models", method: String = "GET") -> URLRequest {
+        var request = URLRequest(url: URL(string: path, relativeTo: Self.base)!)
+        request.httpMethod = method
+        request.setValue("Bearer one", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    /// A request for the model list names no model and has nothing to seal:
+    /// it goes to the gateway as it is, and no replica is selected for it.
+    func testARequestForTheModelListGoesToTheGatewayAsItIs() async throws {
+        let harness = Harness()
+        let router = try harness.router(secret: "test-secret")
+        for path in ["models", "/mount/openai/v1/models?limit=2"] {
+            let response = try await router.open(modelList(path))
+            var body = Data()
+            for try await chunk in response.body {
+                body.append(chunk)
+            }
+            XCTAssertEqual(String(decoding: body, as: UTF8.self), Harness.modelList, "The gateway's answer is returned unchanged.")
+            XCTAssertNil(response.recoveryToken)
+        }
+        XCTAssertEqual(harness.forwarded.map(\.url?.absoluteString), ["https://gw.example/v1/models", "https://gw.example/mount/openai/v1/models?limit=2"])
+        for sent in harness.forwarded {
+            XCTAssertEqual(sent.allHTTPHeaderFields, ["Authorization": "Bearer one"], "Nothing is added: no model, prefix or seal header.")
+        }
+        XCTAssertEqual(harness.catalogReads, 0)
+        XCTAssertTrue(harness.replicas.isEmpty, "No replica is selected or verified.")
+    }
+
+    func testOnlyAGetOfTheModelListIsNotSealed() async throws {
+        let harness = Harness()
+        let router = try harness.router()
+        var withBody = modelList()
+        withBody.httpBody = Data("{}".utf8)
+        var others = [modelList("models/some-model"), modelList("modelsets"), modelList("models/"), modelList(method: "POST"), withBody]
+        for index in others.indices {
+            others[index].setValue("m", forHTTPHeaderField: GatewayRequest.modelHeader)
+            _ = try await router.open(others[index])
+        }
+        XCTAssertTrue(harness.forwarded.isEmpty, "Any other request goes to a replica.")
+        XCTAssertEqual(harness.sealedTo.count, others.count)
+    }
+
+    func testAModelListRequestForAnotherOriginIsRefused() async throws {
+        let harness = Harness()
+        let router = try harness.router()
+        for url in ["https://elsewhere.example/v1/models", "http://gw.example/v1/models", "https://user:secret@gw.example/v1/models"] {
+            var request = modelList()
+            request.url = URL(string: url)
+            await assertError({ if case .configurationError = $0 { return true }; return false }) { try await router.open(request) }
+        }
+        XCTAssertTrue(harness.forwarded.isEmpty, "Nothing leaves for another origin.")
+    }
+
     // MARK: - Policy
 
     func testThePolicyServesOnlyUsableEntries() throws {
@@ -574,10 +644,12 @@ final class GatewayRouterTests: XCTestCase {
         XCTAssertTrue(harness.replicas.allSatisfy(\.closed))
         let closed = { (error: TinfoilError) in error.message == "the client is closed" }
         await assertError(closed) { try await router.open(self.chat(prefix: "m")) }
+        await assertError(closed) { try await router.open(self.modelList()) }
         await assertError(closed) { try await router.ensureVerified(model: "m") }
         await assertError(closed) { try await router.reverify(model: "m") }
         XCTAssertEqual(harness.catalogReads, reads)
         XCTAssertEqual(harness.sealedTo.count, 1)
+        XCTAssertTrue(harness.forwarded.isEmpty)
     }
 }
 

@@ -20,6 +20,12 @@ import FoundationNetworking
 /// With the `catalog` option, the client selects among the catalog's hosts
 /// instead.
 ///
+/// A `GET` without a body whose path ends with `/models` asks for the
+/// gateway's model list, which names no model: it is sent to the gateway as
+/// it is, not sealed, and the gateway's answer is returned unchanged. The
+/// list is not attested, and whether it lists a model changes nothing in how
+/// a request for the model is served.
+///
 /// Experimental: the gateway route is new, and this API may change or be
 /// removed in a later release.
 public final class GatewayHTTPClient: Sendable {
@@ -47,12 +53,17 @@ public final class GatewayHTTPClient: Sendable {
     ///   - get: Fetches the gateway's answers that name a replica and the
     ///     replicas' relayed attestation documents; nil fetches them over
     ///     the network
+    ///   - configuration: Configures the session that sends a request for
+    ///     the model list, which follows redirects only within the gateway's
+    ///     origin; nil sends it with the session that EHBP requests to that
+    ///     origin share
     ///   - verifier: The verifier for a policy
     ///   - processSecret: The process's secret, which is used when
     ///     `userCacheSecret` is unset or empty
     convenience init(
         options: GatewayOptions,
         get: GatewaySelector.Get?,
+        configuration: URLSessionConfiguration? = nil,
         verifier: @escaping (Policy) throws -> any AttestationVerifier,
         processSecret: UserCacheSecret.ProcessSecret = UserCacheSecret.processSecret
     ) throws {
@@ -85,10 +96,15 @@ public final class GatewayHTTPClient: Sendable {
                 try await GatewaySelector.select(at: base, for: caller, prefix: prefix, nonce: nonce, exclude: exclude, get: get)
             }
         }
+        let origin = URLHelpers.origin(from: base.absoluteString)
+        let session = configuration.map {
+            URLSession(configuration: $0, delegate: EHBPRedirectPolicy(origin: origin), delegateQueue: nil)
+        } ?? .ehbp(baseURL: base.absoluteString)
         self.init(router: GatewayRouter(
             baseURL: base,
             policy: policy,
             source: source,
+            forward: { try await GatewayHTTPClient.forward($0, baseURL: base, session: session) },
             secret: secret,
             makeReplica: { replica, attestor in
                 let pin = GatewayCatalog.pin(replica.reference)
@@ -124,6 +140,24 @@ public final class GatewayHTTPClient: Sendable {
 
     init(router: GatewayRouter) {
         self.router = router
+    }
+
+    /// Sends request, which asks for the model list, to the gateway at
+    /// baseURL as it is: without routing headers, a seal or EHBP. session
+    /// follows redirects only within the gateway's origin, and a redirect
+    /// that leads elsewhere is refused.
+    static func forward(_ request: URLRequest, baseURL: URL, session: URLSession) async throws -> RecoverableResponse {
+        let (data, response) = try await session.data(for: request)
+        guard let response = response as? HTTPURLResponse else {
+            throw TinfoilError.network("\(request.url?.absoluteString ?? "the request") returned a response that is not HTTP")
+        }
+        if let refusal = refusedRedirect(response, origin: baseURL.absoluteString) {
+            throw refusal
+        }
+        return RecoverableResponse(response: response, recoveryToken: nil, body: AsyncThrowingStream { continuation in
+            continuation.yield(data)
+            continuation.finish()
+        })
     }
 
     /// Reads the catalog of the gateway at host, from `https://{host}/catalog`,
@@ -205,7 +239,8 @@ public final class GatewayHTTPClient: Sendable {
     /// the model. If the gateway routes the request to another replica, that
     /// one is verified and the request sent again, sealed to it; so is the
     /// request after a rejected key, once. Cancelling the task before a
-    /// resend prevents it.
+    /// resend prevents it. A request for the model list is not sealed; see
+    /// `GatewayHTTPClient`.
     public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let response = try await router.open(request)
         var data = Data()

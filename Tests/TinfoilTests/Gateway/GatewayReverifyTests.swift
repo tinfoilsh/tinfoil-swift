@@ -32,6 +32,7 @@ final class GatewayReverifyTests: XCTestCase {
                 baseURL: base,
                 policy: try GatewayPolicy(pins: ["m": ("tinfoilsh/model-repo", nil)], attestor: attestor),
                 source: .catalog({ ["m": CatalogEntry(repo: "tinfoilsh/model-repo", hosts: self.hosts)] }),
+                forward: { _ in throw TinfoilError.network("no gateway in this test") },
                 secret: "",
                 makeReplica: { replica, attestor in
                     try EnclaveConnection(

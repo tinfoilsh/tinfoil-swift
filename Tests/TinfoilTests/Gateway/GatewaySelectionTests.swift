@@ -31,6 +31,7 @@ final class GatewaySelectionTests: XCTestCase {
         private var _fromDocument: [String: Int] = [:]
         private var _fromRelay: [String: Int] = [:]
         private var _sent: [URLRequest] = []
+        private var _forwarded: [URLRequest] = []
         private var _reply: @Sendable (String) -> (Int, [String: String])? = { _ in nil }
         private var _entry: @Sendable (String) -> CatalogEntry = { CatalogEntry(repo: "tinfoilsh/test", hosts: [$0]) }
         private(set) var router: GatewayRouter!
@@ -52,6 +53,14 @@ final class GatewaySelectionTests: XCTestCase {
                         return GatewaySelection(label: label, entry: self._entry(label), document: Self.document(of: label, for: nonce))
                     }
                 }),
+                forward: { request in
+                    self.lock.withLock { self._forwarded.append(request) }
+                    return RecoverableResponse(
+                        response: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!,
+                        recoveryToken: nil,
+                        body: AsyncThrowingStream { $0.finish() }
+                    )
+                },
                 secret: secret,
                 makeReplica: { replica, _ in Replica(replica, of: self) }
             )
@@ -91,6 +100,7 @@ final class GatewaySelectionTests: XCTestCase {
         /// The sealed requests, in the order that they were sent
         var sent: [URLRequest] { lock.withLock { _sent } }
         var sealedTo: [String] { sent.map { $0.value(forHTTPHeaderField: GatewayRequest.sealHeader) ?? "" } }
+        var forwarded: [URLRequest] { lock.withLock { _forwarded } }
 
         /// Sends a request for the model with the credential and the cache
         /// prefix, and returns the label of the replica that answered it.
@@ -341,6 +351,20 @@ final class GatewaySelectionTests: XCTestCase {
         await assertError(closed) { try await gateway.router.ensureVerified(model: Self.model) }
         await assertError(closed) { try await gateway.router.reverify(model: Self.model) }
         XCTAssertEqual(gateway.asked.count, 1)
+    }
+
+    // MARK: - Model list
+
+    func testARequestForTheModelListAsksForNoReplica() async throws {
+        let gateway = try SelectingGateway("first")
+        var request = URLRequest(url: URL(string: "v1/models", relativeTo: Self.base)!)
+        request.setValue("Bearer one", forHTTPHeaderField: "Authorization")
+        let response = try await gateway.router.open(request)
+        XCTAssertEqual(response.response.statusCode, 200)
+        XCTAssertEqual(gateway.forwarded.map(\.url?.absoluteString), ["https://gw.example/v1/models"])
+        XCTAssertEqual(gateway.forwarded.first?.allHTTPHeaderFields, ["Authorization": "Bearer one"])
+        XCTAssertTrue(gateway.asked.isEmpty, "The gateway is asked for no replica.")
+        XCTAssertTrue(gateway.sent.isEmpty)
     }
 
     // MARK: - Policy

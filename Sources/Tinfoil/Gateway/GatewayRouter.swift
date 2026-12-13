@@ -277,6 +277,8 @@ actor GatewayRouter {
     /// leaving out the replicas labeled in exclude, and returns its answer
     /// for nonce.
     typealias Select = @Sendable (_ caller: GatewayCaller, _ prefix: String, _ nonce: Data, _ exclude: [String]) async throws -> GatewaySelection
+    /// Sends a request to the gateway as it is, neither sealed nor routed.
+    typealias Forward = @Sendable (URLRequest) async throws -> RecoverableResponse
 
     static let maximumSealRedirects = 3
     static let maximumRerouted = 1024
@@ -287,6 +289,7 @@ actor GatewayRouter {
     nonisolated let baseURL: URL
     private let policy: GatewayPolicy
     private let source: Source
+    private let forward: Forward
     private let secret: String
     private let makeReplica: MakeReplica
     private var replicas: [Replica: (replica: any GatewayReplica, models: Set<String>)] = [:]
@@ -300,12 +303,14 @@ actor GatewayRouter {
         baseURL: URL,
         policy: GatewayPolicy,
         source: Source,
+        forward: @escaping Forward,
         secret: String,
         makeReplica: @escaping MakeReplica
     ) {
         self.baseURL = baseURL
         self.policy = policy
         self.source = source
+        self.forward = forward
         self.secret = secret
         self.makeReplica = makeReplica
     }
@@ -443,14 +448,19 @@ actor GatewayRouter {
     /// Prepares request, picks a verified replica of the model it names, and
     /// sends it sealed to that replica, following the gateway to another
     /// replica, verified first, when it answers that it routed the request
-    /// elsewhere. Returns once the response's headers arrive.
+    /// elsewhere. A request for the model list is sent to the gateway as it
+    /// is instead. Returns once the response's headers arrive.
     func open(_ request: URLRequest) async throws -> RecoverableResponse {
         try checkOpen()
         // Each replica makes the same checks; making them here refuses a
-        // request before the gateway is asked for a replica or one verified.
+        // request before the gateway is asked for a replica or one verified,
+        // and keeps a request that no replica receives on the gateway.
         try refuseUnsealedTraffic(request)
         var resolved = request
         resolved.url = try EnclaveConnection.resolve(request.url, against: baseURL, for: "the gateway")
+        if GatewayRequest.listsModels(resolved) {
+            return try await forward(resolved)
+        }
         let prepared = try GatewayRequest.prepare(resolved, secret: secret)
         let model = prepared.value(forHTTPHeaderField: GatewayRequest.modelHeader) ?? ""
         let caller = GatewayCaller(
