@@ -102,6 +102,12 @@ final class FakeVerifier: AttestationVerifier, @unchecked Sendable {
     }
 }
 
+/// What a gateway router sends a request for the model list with, in a test
+/// that sends none
+let noModelList: GatewayRouter.Forward = { _ in
+    throw TinfoilError.network("no model list in this test")
+}
+
 /// Serves each fetch from a script and records the URLs asked for.
 final class FakeNetwork: @unchecked Sendable {
     private let lock = NSLock()

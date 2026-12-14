@@ -249,7 +249,7 @@ final class VerificationReportTests: XCTestCase {
                     "m2": CatalogEntry(repo: "tinfoilsh/model-repo", hosts: ["b.example"]),
                 ]
             }),
-            forward: { _ in throw TinfoilError.network("no gateway in this test") },
+            forward: noModelList,
             secret: "",
             makeReplica: { replica, attestor in
                 try EnclaveConnection(

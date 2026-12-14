@@ -132,10 +132,11 @@ final class GatewayClientTests: XCTestCase {
 
     /// Stands in for a gateway that selects replicas. It answers a request
     /// for a replica with the first of its labels that the request doesn't
-    /// exclude, or with the last, together with the model's entry and the
-    /// replica's document for the request's nonce, and relays the document
-    /// of the replica that a relayed fetch names. Each document carries
-    /// verdict. It records every request.
+    /// exclude, or with the last, in `X-Tinfoil-Seal`, with its repository
+    /// and project in `X-Tinfoil-Repo` and `X-Tinfoil-Project`, and with the
+    /// replica's document for the request's nonce. It relays the document of
+    /// the replica that a relayed fetch names. Each document carries
+    /// `verdict`. It records every request.
     final class FakeGateway: @unchecked Sendable {
         private let lock = NSLock()
         private var _asked: [(url: URL, headers: [String: String])] = []

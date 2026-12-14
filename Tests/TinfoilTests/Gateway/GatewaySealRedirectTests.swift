@@ -163,7 +163,7 @@ final class GatewaySealRedirectTests: XCTestCase {
             baseURL: base,
             policy: try GatewayPolicy(pins: ["m": ("tinfoilsh/model-repo", nil)], attestor: attestor),
             source: .catalog({ ["m": CatalogEntry(repo: "tinfoilsh/model-repo", hosts: ["first.example"])] }),
-            forward: { _ in throw TinfoilError.network("no model list in this test") },
+            forward: noModelList,
             secret: "",
             makeReplica: { replica, attestor in
                 try EnclaveConnection(

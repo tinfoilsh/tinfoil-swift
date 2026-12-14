@@ -126,7 +126,7 @@ final class ReportHostTests: XCTestCase {
             baseURL: base,
             policy: try GatewayPolicy(pins: ["m": ("tinfoilsh/model-repo", nil)], attestor: attestor),
             source: .catalog({ ["m": CatalogEntry(repo: "tinfoilsh/model-repo", hosts: hosts)] }),
-            forward: { _ in throw TinfoilError.network("no gateway in this test") },
+            forward: noModelList,
             secret: "",
             makeReplica: { replica, attestor in
                 try EnclaveConnection(
