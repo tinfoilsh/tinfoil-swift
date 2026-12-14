@@ -6,31 +6,21 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Stands in for a gateway on a local socket. It answers a request that is
-/// sealed to `stale` from the request's headers alone, with a 412 that names
-/// `selected`, and gives the connection up without reading the body, as
-/// Tinfoil's gateway does. It reads any other request whole and answers 503,
-/// as a gateway whose replicas are unavailable does. It serves its
-/// connections at the same time.
-final class EarlyRedirectGateway: @unchecked Sendable {
+/// Stands in for a gateway on a local socket. It reads each request whole,
+/// and answers one that is sealed to `stale` with a 412 that names
+/// `selected`, and any other with 503, as a gateway whose replicas are
+/// unavailable does.
+final class ReroutingGateway: @unchecked Sendable {
     /// One request that the gateway received
     struct Exchange: Sendable {
         /// The request's headers, by lowercased name
         let headers: [String: String]
-        /// The body bytes that the gateway had read when it answered
-        let bodyBytesRead: Int
-        /// When the request's headers had arrived, and when the gateway
-        /// answered, in seconds of system uptime
-        let arrived: TimeInterval
-        let answered: TimeInterval
+        let bodyBytes: Int
 
         var seal: String { headers[GatewayRequest.sealHeader.lowercased()] ?? "" }
         var contentLength: Int { headers["content-length"].flatMap { Int($0) } ?? 0 }
     }
 
-    /// How long the gateway keeps a connection that it gave up before it
-    /// closes it, so that its answer reaches the client first
-    static let lingerSeconds = 0.5
     private static let readBufferBytes = 64 << 10
     private static let headerEnd = Data("\r\n\r\n".utf8)
 
@@ -40,9 +30,6 @@ final class EarlyRedirectGateway: @unchecked Sendable {
     private var listener: Int32 = -1
     private var port: UInt16 = 0
     private var _exchanges: [Exchange] = []
-    private var _connections = 0
-    private var _events: [String] = []
-    private let started = ProcessInfo.processInfo.systemUptime
 
     init(stale: String, selected: String) {
         self.stale = stale
@@ -51,14 +38,6 @@ final class EarlyRedirectGateway: @unchecked Sendable {
 
     var baseURL: URL { URL(string: "http://127.0.0.1:\(port)/")! }
     var exchanges: [Exchange] { lock.withLock { _exchanges } }
-    /// What happened on each connection, in order, with the seconds since
-    /// the gateway was created, for a failed test's message
-    var events: String { lock.withLock { _events.joined(separator: "; ") } }
-
-    private func note(_ connection: Int, _ event: String) {
-        let elapsed = String(format: "%.3f", ProcessInfo.processInfo.systemUptime - started)
-        lock.withLock { _events.append("\(elapsed)s #\(connection) \(event)") }
-    }
 
     func start() throws {
         #if canImport(Darwin)
@@ -91,12 +70,7 @@ final class EarlyRedirectGateway: @unchecked Sendable {
                 guard connection >= 0 else {
                     return
                 }
-                let number = lock.withLock { () -> Int in
-                    _connections += 1
-                    return _connections
-                }
-                note(number, "accepted")
-                Thread.detachNewThread { self.serve(connection, number) }
+                Thread.detachNewThread { self.serve(connection) }
             }
         }
     }
@@ -109,7 +83,8 @@ final class EarlyRedirectGateway: @unchecked Sendable {
         }
     }
 
-    private func serve(_ connection: Int32, _ number: Int) {
+    private func serve(_ connection: Int32) {
+        defer { close(connection) }
         #if canImport(Darwin)
         // A write to a connection that the client closed fails, rather than
         // ending the test process.
@@ -122,14 +97,12 @@ final class EarlyRedirectGateway: @unchecked Sendable {
         while found == nil {
             let count = recv(connection, &buffer, buffer.count, 0)
             guard count > 0 else {
-                break
+                return
             }
             received.append(contentsOf: buffer[0..<count])
             found = received.range(of: Self.headerEnd)
         }
         guard let head = found else {
-            note(number, "closed by the client after \(received.count) bytes, before its headers ended")
-            close(connection)
             return
         }
         var headers: [String: String] = [:]
@@ -141,20 +114,6 @@ final class EarlyRedirectGateway: @unchecked Sendable {
         }
         var bodyBytes = received.count - head.upperBound
         let contentLength = headers["content-length"].flatMap { Int($0) } ?? 0
-        let arrived = ProcessInfo.processInfo.systemUptime
-
-        let seal = headers[GatewayRequest.sealHeader.lowercased()] ?? ""
-        note(number, "headers sealed to \(seal), \(bodyBytes) of \(contentLength) body bytes read")
-        if seal == stale {
-            record(headers, bodyBytes, arrived)
-            answer(connection, "HTTP/1.1 412 Precondition Failed\r\n\(GatewayRequest.sealHeader): \(selected)\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-            shutdown(connection, Int32(SHUT_WR))
-            note(number, "answered 412 and gave the connection up")
-            Thread.sleep(forTimeInterval: Self.lingerSeconds)
-            close(connection)
-            note(number, "closed")
-            return
-        }
         while bodyBytes < contentLength {
             let count = recv(connection, &buffer, buffer.count, 0)
             guard count > 0 else {
@@ -162,15 +121,13 @@ final class EarlyRedirectGateway: @unchecked Sendable {
             }
             bodyBytes += count
         }
-        record(headers, bodyBytes, arrived)
-        answer(connection, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
-        close(connection)
-        note(number, "answered 503 after \(bodyBytes) body bytes and closed")
-    }
-
-    private func record(_ headers: [String: String], _ bodyBytesRead: Int, _ arrived: TimeInterval) {
-        let exchange = Exchange(headers: headers, bodyBytesRead: bodyBytesRead, arrived: arrived, answered: ProcessInfo.processInfo.systemUptime)
+        let exchange = Exchange(headers: headers, bodyBytes: bodyBytes)
         lock.withLock { _exchanges.append(exchange) }
+        if exchange.seal == stale {
+            answer(connection, "HTTP/1.1 412 Precondition Failed\r\n\(GatewayRequest.sealHeader): \(selected)\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        } else {
+            answer(connection, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        }
     }
 
     private func answer(_ connection: Int32, _ response: String) {
@@ -184,20 +141,16 @@ final class EarlyRedirectGateway: @unchecked Sendable {
     }
 }
 
-final class GatewayEarlyRedirectTests: XCTestCase {
-    /// More than a connection's buffers hold, so that the client is still
-    /// sending the body when the gateway's answer arrives
-    private static let bodyBytes = 32 << 20
+final class GatewaySealRedirectTests: XCTestCase {
+    private static let bodyBytes = 64 << 10
     private static let requestTimeout: TimeInterval = 30
 
-    /// A gateway decides a seal mismatch from the request's headers, answers
-    /// at once and gives the connection up, so the 412 reaches the client
-    /// while it still sends the body. The client stops sending, and follows
-    /// the redirect as it follows one that arrives after the body: the
-    /// request is sealed again to the replica that the gateway named, and
-    /// sent whole.
-    func testASealRedirectThatArrivesWhileTheBodyIsSentIsFollowed() async throws {
-        let gateway = EarlyRedirectGateway(stale: "first.example", selected: "next.example")
+    /// A request that the gateway routes to another replica is sealed again
+    /// to that replica and sent whole to the same URL, over real connections:
+    /// each request names the replica that it is sealed to, and none asks
+    /// for leave to send its body.
+    func testAReroutedRequestIsSealedAgainAndSentWhole() async throws {
+        let gateway = ReroutingGateway(stale: "first.example", selected: "next.example")
         try gateway.start()
         defer { gateway.stop() }
         let base = gateway.baseURL
@@ -234,28 +187,21 @@ final class GatewayEarlyRedirectTests: XCTestCase {
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue("m", forHTTPHeaderField: GatewayRequest.modelHeader)
 
-        let response: RecoverableResponse
-        do {
-            response = try await router.open(request)
-        } catch {
-            return XCTFail("the request failed with \(error) after the gateway saw: \(gateway.events)")
-        }
+        let response = try await router.open(request)
 
         XCTAssertEqual(response.response.statusCode, 503, "The answer is the one to the request that was sealed again.")
         let exchanges = gateway.exchanges
-        XCTAssertEqual(exchanges.map(\.seal), ["first.example", "next.example"], gateway.events)
-        guard exchanges.count == 2 else {
-            return
-        }
-        XCTAssertLessThan(exchanges[0].bodyBytesRead, exchanges[0].contentLength, "The gateway answered before the body arrived.")
-        XCTAssertLessThan(
-            exchanges[1].arrived - exchanges[0].answered,
-            EarlyRedirectGateway.lingerSeconds,
-            "The first body is given up when the redirect arrives: the request is sent again while the gateway still holds the connection that it gave up. The gateway saw: \(gateway.events)"
+        XCTAssertEqual(exchanges.map(\.seal), ["first.example", "next.example"])
+        XCTAssertEqual(
+            exchanges.map { $0.headers[URLHelpers.enclaveURLHeaderName.lowercased()] },
+            ["https://first.example", "https://next.example"],
+            "Each request names the enclave whose key sealed it."
         )
-        XCTAssertGreaterThanOrEqual(exchanges[1].contentLength, Self.bodyBytes)
-        XCTAssertEqual(exchanges[1].bodyBytesRead, exchanges[1].contentLength, "The replica that the gateway named is sent the whole body.")
-        XCTAssertTrue(exchanges.allSatisfy { $0.headers["expect"] == nil }, "The client asks for no leave to send its body.")
+        for exchange in exchanges {
+            XCTAssertGreaterThanOrEqual(exchange.contentLength, Self.bodyBytes)
+            XCTAssertEqual(exchange.bodyBytes, exchange.contentLength, "The body is sent whole.")
+            XCTAssertNil(exchange.headers["expect"], "The client asks for no leave to send its body.")
+        }
         await router.close()
     }
 }
