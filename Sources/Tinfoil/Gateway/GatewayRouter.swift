@@ -342,17 +342,7 @@ actor GatewayRouter {
             return verification
         }
         let (hosts, base) = try policy.resolve(model, in: catalog())
-        var failure: Error?
-        for host in Self.rank(hosts, prefix: model, first: "") {
-            try Task.checkCancellation()
-            do {
-                return try await verified(base.on(host)).verification
-            } catch {
-                try checkOpen()
-                failure = error
-            }
-        }
-        throw failure ?? TinfoilError.configuration("model \"\(model)\" has no replicas")
+        return try await firstVerified(base, on: Self.rank(hosts, prefix: model, first: "")).verification
     }
 
     /// Verifies again the replica that `ensureVerified(model:)` would return.
@@ -514,18 +504,8 @@ actor GatewayRouter {
         switch source {
         case .catalog(let catalog):
             let (hosts, base) = try policy.resolve(caller.model, in: catalog())
-            var failure: Error?
-            for host in Self.rank(hosts, prefix: prefix, first: rerouted[prefix] ?? "") {
-                try Task.checkCancellation()
-                do {
-                    let replica = base.on(host)
-                    return (replica, try await verified(replica).transport)
-                } catch {
-                    try checkOpen()
-                    failure = error
-                }
-            }
-            throw failure ?? TinfoilError.configuration("model \"\(caller.model)\" has no replicas")
+            let found = try await firstVerified(base, on: Self.rank(hosts, prefix: prefix, first: rerouted[prefix] ?? ""))
+            return (found.replica, found.transport)
         case .gateway(let select):
             let known = selected.of(caller)
             for label in Self.rank(known.map(\.host), prefix: prefix, first: rerouted[prefix] ?? "") {
@@ -543,6 +523,28 @@ actor GatewayRouter {
             }
             return try await selectedReplica(for: caller, prefix: prefix, select: select)
         }
+    }
+
+    /// The first of hosts on which base, a model's replica without its host,
+    /// verifies, with its transport and verification. With none it throws
+    /// the last failure.
+    private func firstVerified(
+        _ base: Replica,
+        on hosts: [String]
+    ) async throws -> (replica: Replica, transport: any GatewayReplica, verification: VerificationReport) {
+        var failure: Error?
+        for host in hosts {
+            try Task.checkCancellation()
+            do {
+                let replica = base.on(host)
+                let (transport, verification) = try await verified(replica)
+                return (replica, transport, verification)
+            } catch {
+                try checkOpen()
+                failure = error
+            }
+        }
+        throw failure ?? TinfoilError.configuration("model \"\(base.pinnedModel)\" has no replicas")
     }
 
     /// Asks the gateway for a replica for caller's request with prefix and
