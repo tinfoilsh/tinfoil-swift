@@ -396,8 +396,7 @@ actor GatewayRouter {
     }
 
     /// `reverify(model:)` when the gateway selects: a replica that loses its
-    /// verification is given up, for every caller, for the next that the
-    /// gateway names.
+    /// verification is given up for the next that the gateway names.
     private func reverifySelected(model: String) async throws -> VerificationReport {
         let caller = GatewayCaller(model: model, authorization: "")
         var failure: Error?
@@ -414,14 +413,14 @@ actor GatewayRouter {
                     throw error
                 }
                 failure = error
-                giveUp(replica)
+                selected.forget(replica, for: caller.key)
             }
         }
         throw failure ?? TinfoilError.configuration("model \"\(model)\" has no replicas")
     }
 
     /// An entry for each replica that the router keeps and has tried to
-    /// verify, without verifying anything
+    /// verify, failed ones included, without verifying anything
     var replicaVerifications: [ReplicaVerification] {
         get async {
             var results: [ReplicaVerification] = []
@@ -496,9 +495,6 @@ actor GatewayRouter {
             do {
                 transport = try await verified(replica).transport
             } catch let error as TinfoilError {
-                if case .gateway = source {
-                    giveUp(replica)
-                }
                 throw error.prefixed("following gateway route to enclave \(routed)")
             }
             remember(prefix, routed)
@@ -513,8 +509,7 @@ actor GatewayRouter {
     /// the prefix's order, that verifies. When the gateway selects, it is
     /// the first that verifies of the replicas that the gateway has named
     /// for caller, in the same order, and with none of those the replica
-    /// that the gateway selects. A replica that the gateway named and that
-    /// no longer verifies is given up, for every caller.
+    /// that the gateway selects.
     private func candidate(for caller: GatewayCaller, prefix: String) async throws -> (replica: Replica, transport: any GatewayReplica) {
         switch source {
         case .catalog(let catalog):
@@ -529,7 +524,7 @@ actor GatewayRouter {
                 } catch {
                     try checkOpen()
                     try Task.checkCancellation()
-                    giveUp(replica)
+                    selected.forget(replica, for: caller.key)
                 }
             }
             return try await selectedReplica(for: caller, prefix: prefix, select: select)
@@ -561,9 +556,8 @@ actor GatewayRouter {
     /// Asks the gateway for a replica for caller's request with prefix and
     /// returns it once its attestation document, which comes with the
     /// answer, verifies under the policy resolved for the model from the
-    /// answer's project and repository. A replica that fails is not kept,
-    /// and is left out of the next answer, up to `maximumSelections`
-    /// answers.
+    /// answer's project and repository. A replica that fails is left out of
+    /// the next answer, up to `maximumSelections` answers.
     private func selectedReplica(
         for caller: GatewayCaller,
         prefix: String,
@@ -587,7 +581,6 @@ actor GatewayRouter {
                     try checkOpen()
                     try Task.checkCancellation()
                     failure = error
-                    giveUp(replica)
                     exclude.append(selection.label)
                     continue
                 }
@@ -608,8 +601,8 @@ actor GatewayRouter {
     }
 
     /// replica's transport, made on first use. The router keeps at most
-    /// `maximumReplicas` replicas: for one more, it gives up the replica
-    /// that it used least recently.
+    /// `maximumReplicas` replicas, those that failed verification included:
+    /// for one more, it gives up the replica that it used least recently.
     private func replicaTransport(for replica: Replica) throws -> any GatewayReplica {
         try checkOpen()
         uses += 1

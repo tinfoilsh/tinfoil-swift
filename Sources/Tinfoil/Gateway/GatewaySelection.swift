@@ -69,11 +69,15 @@ struct GatewayCallerReplicas {
         known[caller] = replicas
     }
 
+    mutating func forget(_ replica: GatewayRouter.Replica, for caller: GatewayCaller.Key) {
+        let rest = of(caller).filter { $0 != replica }
+        known[caller] = rest.isEmpty ? nil : rest
+    }
+
     /// Drops replica from the replicas of every caller.
     mutating func forget(_ replica: GatewayRouter.Replica) {
-        for (caller, replicas) in known where replicas.contains(replica) {
-            let rest = replicas.filter { $0 != replica }
-            known[caller] = rest.isEmpty ? nil : rest
+        for caller in known.keys {
+            forget(replica, for: caller)
         }
     }
 }

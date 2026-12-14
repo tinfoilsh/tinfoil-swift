@@ -212,14 +212,11 @@ public final class GatewayHTTPClient: Sendable {
     }
 
     /// One entry for each replica that the client keeps and has tried to
-    /// verify, once the attempt has finished, sorted by host, or by the
-    /// label that the gateway names a replica by, without I/O. The client
-    /// keeps at most 256 replicas: for one more, it gives up the replica
-    /// that it used least recently, which a later request verifies again.
-    /// With a catalog, replicas that failed verification are included. When
-    /// the gateway selects, a replica that fails verification is not kept,
-    /// so it has no entry: `onVerificationAttempt` and the request's error
-    /// report its failure. An entry's `current` follows the rule of
+    /// verify, once the attempt has finished, failed replicas included,
+    /// sorted by host, or by the label that the gateway names a replica by,
+    /// without I/O. The client keeps at most 256 replicas: for one more, it
+    /// gives up the replica that it used least recently, which a later
+    /// request verifies again. An entry's `current` follows the rule of
     /// `EnclaveHTTPClient.currentVerification` for that replica: the report
     /// of the replica's verification while it is fresh and has not been
     /// discarded, and otherwise nil. Its `lastAttempt` holds the replica's

@@ -312,7 +312,8 @@ final class GatewaySelectionTests: XCTestCase {
         XCTAssertEqual(Set(gateway.nonces).count, 3, "Each request for a replica has a fresh nonce.")
         XCTAssertEqual(gateway.sealedTo, ["good"], "Nothing is sent to a replica that failed verification.")
         var entries = await gateway.router.replicaVerifications
-        XCTAssertEqual(entries.map(\.host), ["good"], "A replica that fails verification is not kept.")
+        XCTAssertEqual(entries.map(\.host), ["bad", "good", "worse"], "Each replica that was tried is reported.")
+        XCTAssertEqual(entries.map { $0.lastAttempt.error?.message }, ["bad does not verify", nil, "worse does not verify"])
 
         let never = try SelectingGateway("bad")
         never.broken = ["bad"]
@@ -322,7 +323,9 @@ final class GatewaySelectionTests: XCTestCase {
         XCTAssertEqual(never.asked.count, GatewayRouter.maximumSelections, "The gateway is asked a bounded number of times.")
         XCTAssertTrue(never.sent.isEmpty)
         entries = await never.router.replicaVerifications
-        XCTAssertTrue(entries.isEmpty)
+        XCTAssertEqual(entries.map(\.host), ["bad"])
+        XCTAssertNil(entries.first?.current)
+        XCTAssertEqual(entries.first?.lastAttempt.error?.message, "bad does not verify")
     }
 
     func testAKnownReplicaThatNoLongerVerifiesIsReplaced() async throws {
@@ -342,22 +345,31 @@ final class GatewaySelectionTests: XCTestCase {
         XCTAssertEqual(answered, "second")
         XCTAssertEqual(gateway.asked.count, 2, "The replica that was given up is not asked about again.")
         let entries = await gateway.router.replicaVerifications
-        XCTAssertEqual(entries.map(\.host), ["second"], "A replica that no longer verifies is not kept.")
+        XCTAssertEqual(entries.map(\.host), ["first", "second"])
+        XCTAssertNil(entries.first?.current, "The replica that no longer verifies is reported with its failure.")
+        XCTAssertEqual(entries.first?.lastAttempt.error?.message, "first does not verify")
     }
 
     /// A replica that the gateway moves a request to and that fails
-    /// verification is not kept either.
-    func testAReplicaThatARequestIsMovedToAndThatFailsIsNotKept() async throws {
+    /// verification is reported, and is not one of the caller's replicas.
+    func testAReplicaThatARequestIsMovedToAndThatFailsIsNotTheCallers() async throws {
         let gateway = try SelectingGateway("first")
         gateway.broken = ["second"]
         gateway.reply = { $0 == "first" ? (412, [GatewayRequest.sealHeader: "second"]) : nil }
         await assertError({
             if case .attestationError = $0 { return $0.message == "following gateway route to enclave second: second does not verify" }
             return false
-        }) { try await gateway.request("Bearer one", prefix: "") }
+        }) { try await gateway.request("Bearer one", prefix: "moved") }
         XCTAssertEqual(gateway.sealedTo, ["first"])
         let entries = await gateway.router.replicaVerifications
-        XCTAssertEqual(entries.map(\.host), ["first"])
+        XCTAssertEqual(entries.map(\.host), ["first", "second"])
+        XCTAssertEqual(entries.last?.lastAttempt.error?.message, "second does not verify")
+
+        gateway.reply = { _ in nil }
+        let attempts = gateway.attempts.count
+        let answered = try await gateway.request("Bearer one", prefix: "moved")
+        XCTAssertEqual(answered, "first")
+        XCTAssertEqual(gateway.attempts.count, attempts, "The replica that failed is not tried for the caller's next request.")
     }
 
     // MARK: - One label under two entries
@@ -375,7 +387,8 @@ final class GatewaySelectionTests: XCTestCase {
         XCTAssertEqual(gateway.attempts.map(\.reference), ["tinfoil-inference/a", "tinfoil-inference/b"], "Each entry is tried once.")
         XCTAssertEqual(gateway.asked.map(\.exclude), [[], ["first"]])
         let entries = await gateway.router.replicaVerifications
-        XCTAssertEqual(entries.map(\.reference), ["tinfoil-inference/b"], "The request is sealed under the entry that verified.")
+        XCTAssertEqual(entries.map(\.reference), ["tinfoil-inference/a", "tinfoil-inference/b"], "Each entry is reported.")
+        XCTAssertEqual(entries.map { $0.current != nil }, [false, true], "The request is sealed under the entry that verified.")
     }
 
     /// A caller that knows one label under two entries tries each once: the
@@ -407,7 +420,7 @@ final class GatewaySelectionTests: XCTestCase {
         )
         XCTAssertEqual(gateway.asked.count, 2, "The gateway is not asked again while a replica of the caller verifies.")
         let entries = await gateway.router.replicaVerifications
-        XCTAssertEqual(entries.map(\.reference), ["tinfoil-inference/a"])
+        XCTAssertEqual(entries.map { $0.current != nil }, [true, false], "Only the entry that verifies is in use.")
     }
 
     // MARK: - Bound on replicas
@@ -442,6 +455,22 @@ final class GatewaySelectionTests: XCTestCase {
         entries = await gateway.router.replicaVerifications
         XCTAssertEqual(entries.count, bound, "The router never keeps more replicas than its bound.")
         XCTAssertEqual(entries.map(\.host), ["first", "third"])
+    }
+
+    /// A replica that failed verification keeps its entry, inside the same
+    /// bound, and is given up when it is the one used least recently.
+    func testAReplicaThatFailedVerificationIsKeptWithinTheBound() async throws {
+        let gateway = try SelectingGateway("bad", "good", "third", maximumReplicas: 2)
+        gateway.broken = ["bad"]
+        _ = try await gateway.request("Bearer one", prefix: "")
+        var entries = await gateway.router.replicaVerifications
+        XCTAssertEqual(entries.map(\.host), ["bad", "good"])
+        XCTAssertEqual(entries.first?.lastAttempt.error?.message, "bad does not verify")
+
+        let answered = try await gateway.request("Bearer two", prefix: "")
+        XCTAssertEqual(answered, "third")
+        entries = await gateway.router.replicaVerifications
+        XCTAssertEqual(entries.map(\.host), ["good", "third"], "The failed replica was used least recently.")
     }
 
     func testReverifyMovesOnFromAReplicaThatLosesItsVerification() async throws {
@@ -559,6 +588,10 @@ final class GatewaySelectionTests: XCTestCase {
         XCTAssertEqual(known.last, replica(String(repeating: "r", count: GatewayCallerReplicas.maximumReplicas + 1)), "A replica that is known is not added again.")
         let only = GatewayCaller(model: "one", authorization: "").key
         selected.learn(replica("rr"), for: only)
+        selected.learn(replica("rrr"), for: only)
+        selected.forget(replica("rrr"), for: only)
+        XCTAssertEqual(selected.of(only), [replica("rr")])
+        XCTAssertTrue(selected.of(one).contains(replica("rrr")), "A replica that one caller forgets stays another's.")
         selected.forget(replica("rr"))
         XCTAssertFalse(selected.of(one).contains(replica("rr")), "A replica that is given up is gone from every caller.")
         XCTAssertNil(selected.known[only], "A caller without a replica left takes no place in the table.")
