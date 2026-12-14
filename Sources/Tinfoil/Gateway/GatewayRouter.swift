@@ -522,11 +522,7 @@ actor GatewayRouter {
             let found = try await firstVerified(base, on: Self.rank(hosts, prefix: prefix, first: rerouted[prefix] ?? ""))
             return (found.replica, found.transport)
         case .gateway(let select):
-            let known = selected.of(caller.key)
-            for label in Self.rank(known.map(\.host), prefix: prefix, first: rerouted[prefix] ?? "") {
-                guard let replica = known.first(where: { $0.host == label }) else {
-                    continue
-                }
+            for replica in Self.order(selected.of(caller.key), prefix: prefix, first: rerouted[prefix] ?? "") {
                 try Task.checkCancellation()
                 do {
                     return (replica, try await verified(replica).transport)
@@ -645,6 +641,16 @@ actor GatewayRouter {
             rerouted = [:]
         }
         rerouted[prefix] = host
+    }
+
+    /// replicas in the order that `rank` gives their hosts, each once, so
+    /// that two replicas that one label names under different entries are
+    /// both tried
+    static func order(_ replicas: [Replica], prefix: String, first: String) -> [Replica] {
+        var remaining = replicas
+        return rank(replicas.map(\.host), prefix: prefix, first: first).compactMap { host in
+            remaining.firstIndex { $0.host == host }.map { remaining.remove(at: $0) }
+        }
     }
 
     /// hosts ordered by rendezvous score for a cache prefix, with first, if

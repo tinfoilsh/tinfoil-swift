@@ -360,6 +360,56 @@ final class GatewaySelectionTests: XCTestCase {
         XCTAssertEqual(entries.map(\.host), ["first"])
     }
 
+    // MARK: - One label under two entries
+
+    /// Two answers for one caller that name one label with different entries
+    /// are each tried once, under their own entry.
+    func testAnswersThatNameOneLabelWithDifferentEntriesAreEachTried() async throws {
+        let gateway = try SelectingGateway("first", pins: [:])
+        gateway.entry = { label, number in
+            CatalogEntry(project: number == 1 ? "tinfoil-inference/a" : "tinfoil-inference/b", hosts: [label])
+        }
+        gateway.broken = ["tinfoil-inference/a"]
+        let answered = try await gateway.request("Bearer one", prefix: "")
+        XCTAssertEqual(answered, "first")
+        XCTAssertEqual(gateway.attempts.map(\.reference), ["tinfoil-inference/a", "tinfoil-inference/b"], "Each entry is tried once.")
+        XCTAssertEqual(gateway.asked.map(\.exclude), [[], ["first"]])
+        let entries = await gateway.router.replicaVerifications
+        XCTAssertEqual(entries.map(\.reference), ["tinfoil-inference/b"], "The request is sealed under the entry that verified.")
+    }
+
+    /// A caller that knows one label under two entries tries each once: the
+    /// second is not passed over for the first.
+    func testACallersReplicasOfOneLabelAreEachTried() async throws {
+        let gateway = try SelectingGateway("first", pins: [:])
+        gateway.entry = { label, number in
+            CatalogEntry(project: number == 1 ? "tinfoil-inference/a" : "tinfoil-inference/b", hosts: [label])
+        }
+        // While the gateway holds its first answer, the caller sends another
+        // request, so that it knows the label under entry b and then under
+        // entry a.
+        gateway.beforeAnswer = { [unowned gateway] number in
+            if number == 1 {
+                _ = try? await gateway.request("Bearer one", prefix: "")
+            }
+        }
+        _ = try await gateway.request("Bearer one", prefix: "")
+        XCTAssertEqual(gateway.attempts.map(\.reference), ["tinfoil-inference/b", "tinfoil-inference/a"])
+
+        gateway.broken = ["tinfoil-inference/b"]
+        gateway.clock.advance(by: 2 * 3600)
+        let answered = try await gateway.request("Bearer one", prefix: "")
+        XCTAssertEqual(answered, "first")
+        XCTAssertEqual(
+            gateway.attempts.dropFirst(2).map(\.reference),
+            ["tinfoil-inference/b", "tinfoil-inference/a"],
+            "Each of the caller's replicas is tried once, under its own entry."
+        )
+        XCTAssertEqual(gateway.asked.count, 2, "The gateway is not asked again while a replica of the caller verifies.")
+        let entries = await gateway.router.replicaVerifications
+        XCTAssertEqual(entries.map(\.reference), ["tinfoil-inference/a"])
+    }
+
     // MARK: - Bound on replicas
 
     /// The router keeps a bounded number of replicas, whichever callers they
