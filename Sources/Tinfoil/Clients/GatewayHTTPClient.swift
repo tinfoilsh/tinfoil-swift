@@ -17,8 +17,9 @@ import FoundationNetworking
 /// asks it for one when it knows none, verifies the attestation document
 /// that comes with the answer under its own policy before it seals anything,
 /// and then seals to the replicas that the gateway names for the caller.
-/// With the `catalog` option, the client selects among the catalog's hosts
-/// instead.
+/// The client keeps a caller's replicas under a digest of the header, not
+/// the header itself. With the `catalog` option, the client selects among
+/// the catalog's hosts instead.
 ///
 /// A `GET` without a body whose path ends with `/models` asks for the
 /// gateway's model list, which names no model: it is sent to the gateway as

@@ -355,7 +355,11 @@ it knows none, at `{url}/replica-attestation`, verifies the attestation
 document that comes with the answer under its own policy before it seals
 anything, and then seals to the replicas that the gateway names for that
 caller. A replica is named by a label, which `ReplicaVerification.host`
-holds and which is not a host to connect to.
+holds and which is not a host to connect to. The client keeps at most 256
+replicas, giving up the one that it used least recently, and, when the
+gateway selects, does not keep a replica that fails verification:
+`replicas` has no entry for it, and `onVerificationAttempt` and the
+request's error report the failure.
 
 | 0.9.0 | now |
 |---|---|
