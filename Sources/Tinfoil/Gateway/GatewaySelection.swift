@@ -77,10 +77,13 @@ enum GatewaySelector {
     /// and the response of a `2xx` reply and throws for any other
     typealias Get = @Sendable (_ url: URL, _ headers: [String: String]) async throws -> (body: Data, response: HTTPURLResponse)
 
-    /// The GET that fetches over the network, under the bounds of an
-    /// attestation fetch
-    static let defaultGet: Get = { url, headers in
-        try await DocumentFetcher().fetchResponse(url, headers: headers)
+    /// The GET that asks a gateway for a replica through fetcher, under the
+    /// bounds of an attestation fetch. The request carries the caller's
+    /// credential, so it follows no redirect.
+    static func get(through fetcher: DocumentFetcher = DocumentFetcher()) -> Get {
+        { url, headers in
+            try await fetcher.fetchResponse(url, headers: headers, followingRedirects: false)
+        }
     }
 
     /// `{base}/replica-attestation?nonce={hex}[&exclude={labels}]`
@@ -108,7 +111,8 @@ enum GatewaySelector {
     /// and the cache prefix when the caller's request has them, since the
     /// gateway selects as it routes a request with these headers. A model
     /// that the gateway does not serve is a configuration error, and any
-    /// other failure a network error, except the caller's cancellation.
+    /// other failure, a redirect included, a network error, except the
+    /// caller's cancellation.
     static func select(
         at base: URL,
         for caller: GatewayCaller,

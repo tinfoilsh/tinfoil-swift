@@ -40,11 +40,13 @@ struct DocumentFetcher: Sendable {
 
     /// Fetches url as `fetch` does, and also returns the successful response,
     /// whose headers a router attestation fetch reads. The request carries
-    /// headers besides the SDK's own; an `Authorization` among them is not
-    /// sent on to another origin that a redirect names.
+    /// headers besides the SDK's own. Without `followingRedirects`, as for a
+    /// request that carries a credential, no redirect is followed: one is a
+    /// network error, and nothing is sent where it points.
     func fetchResponse(
         _ url: URL,
         headers: [String: String] = [:],
+        followingRedirects: Bool = true,
         allowingLoopbackHTTP: Bool = false
     ) async throws -> (body: Data, response: HTTPURLResponse) {
         let loopbackHTTP = allowingLoopbackHTTP && url.scheme?.lowercased() == "http" && URLHelpers.hasLoopbackHost(url)
@@ -63,10 +65,7 @@ struct DocumentFetcher: Sendable {
         configuration.timeoutIntervalForResource = timeout
         configuration.urlCache = nil
         configuration.httpShouldSetCookies = false
-        let redirects = RedirectPolicy(
-            maximumRedirects: Self.maximumRedirects,
-            origin: URLHelpers.origin(from: url.absoluteString)
-        )
+        let redirects = RedirectPolicy(maximumRedirects: followingRedirects ? Self.maximumRedirects : nil)
         let session = URLSession(configuration: configuration, delegate: redirects, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
@@ -116,22 +115,17 @@ struct DocumentFetcher: Sendable {
 }
 
 /// Follows HTTPS redirects up to a limit and refuses any other, recording why
-/// so the fetch can report it instead of the redirect response. A redirect
-/// that leaves the origin of the fetch is followed without the request's
-/// `Authorization` header.
+/// so the fetch can report it instead of the redirect response. Without a
+/// limit it refuses every redirect.
 private final class RedirectPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private static let credentialHeader = "Authorization"
-
-    private let maximumRedirects: Int
-    /// The origin that the fetch was sent to
-    private let origin: String
+    /// How many redirects are followed, or nil to follow none
+    private let maximumRedirects: Int?
     private let lock = NSLock()
     private var followed = 0
     private var _refusal: String?
 
-    init(maximumRedirects: Int, origin: String) {
+    init(maximumRedirects: Int?) {
         self.maximumRedirects = maximumRedirects
-        self.origin = origin
     }
 
     var refusal: String? {
@@ -148,19 +142,19 @@ private final class RedirectPolicy: NSObject, URLSessionTaskDelegate, @unchecked
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         lock.lock()
-        if request.url?.scheme?.lowercased() != "https" {
-            _refusal = "refusing redirect to non-HTTPS URL \(request.url?.absoluteString ?? "(none)")"
-        } else if followed >= maximumRedirects {
-            _refusal = "stopped after \(maximumRedirects) redirects"
+        if let maximumRedirects {
+            if request.url?.scheme?.lowercased() != "https" {
+                _refusal = "refusing redirect to non-HTTPS URL \(request.url?.absoluteString ?? "(none)")"
+            } else if followed >= maximumRedirects {
+                _refusal = "stopped after \(maximumRedirects) redirects"
+            } else {
+                followed += 1
+            }
         } else {
-            followed += 1
+            _refusal = "refusing redirect to \(request.url?.absoluteString ?? "(none)"): this request is not redirected"
         }
         let refused = _refusal != nil
         lock.unlock()
-        var next = request
-        if request.url.map({ URLHelpers.origin(from: $0.absoluteString) }) != origin {
-            next.setValue(nil, forHTTPHeaderField: Self.credentialHeader)
-        }
-        completionHandler(refused ? nil : next)
+        completionHandler(refused ? nil : request)
     }
 }

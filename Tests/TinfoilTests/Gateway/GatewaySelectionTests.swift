@@ -503,6 +503,42 @@ final class GatewaySelectionTests: XCTestCase {
         }
     }
 
+    /// The request for a replica carries the credential, so no redirect of
+    /// it is followed, within the gateway's origin or not: the redirect is
+    /// a network error, and nothing is sent where it points.
+    func testARedirectOfTheRequestForAReplicaIsNotFollowed() async throws {
+        let base = URL(string: "https://gateway.example/mount")!
+        let nonce = Data(repeating: 0x6e, count: GatewaySelector.nonceBytes)
+        let asked = try GatewaySelector.url(base, nonce: nonce, exclude: [])
+        let fetcher = DocumentFetcher {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StubURLProtocol.self]
+            return configuration
+        }
+        for location in ["https://elsewhere.example/replica-attestation", "https://gateway.example/moved/replica-attestation"] {
+            StubURLProtocol.serve { request in
+                request.url == asked
+                    ? .redirect(to: URL(string: location)!)
+                    : .headed(status: 200, headers: [GatewayRequest.sealHeader: "replica.example"], body: Data("document".utf8))
+            }
+            await assertError({
+                if case .networkError(let failure) = $0 { return failure.message.contains("refusing redirect to \(location)") }
+                return false
+            }) {
+                try await GatewaySelector.select(
+                    at: base,
+                    for: GatewayCaller(model: "m", authorization: "Bearer key"),
+                    prefix: "",
+                    nonce: nonce,
+                    exclude: [],
+                    get: GatewaySelector.get(through: fetcher)
+                )
+            }
+            XCTAssertEqual(StubURLProtocol.requests.map(\.url), [asked], "Nothing is sent to \(location).")
+            XCTAssertEqual(StubURLProtocol.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer key")
+        }
+    }
+
     func testAnAnswerThatNamesNoSingleReplicaIsANetworkError() async {
         let nonce = Data(repeating: 1, count: GatewaySelector.nonceBytes)
         let select = { (endpoint: Endpoint, nonce: Data) in

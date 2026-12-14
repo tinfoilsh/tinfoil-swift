@@ -75,10 +75,14 @@ public final class GatewayHTTPClient: Sendable {
             throw TinfoilError.configuration("invalid gateway URL: the gateway URL must use HTTPS")
         }
         let secret = try UserCacheSecret.resolve(explicit: options.userCacheSecret, process: processSecret)
-        let get = get ?? GatewaySelector.defaultGet
         // Attestation documents are relayed through the gateway, under the
         // URL that it is mounted at.
-        let relay = AttestationFetcher.relay(base, get: { try await get($0, [:]).body })
+        let relay = AttestationFetcher.relay(base, get: { url in
+            if let get {
+                return try await get(url, [:]).body
+            }
+            return try await DocumentFetcher().fetch(url)
+        })
         let attestor = { (policy: Policy) throws -> Attestor in
             Attestor(verifier: try verifier(policy), verificationCheck: verificationCheck, fetchAttestation: relay)
         }
@@ -92,8 +96,9 @@ public final class GatewayHTTPClient: Sendable {
         if let catalog = options.catalog {
             source = .catalog(catalog)
         } else {
+            let ask = get ?? GatewaySelector.get()
             source = .gateway { caller, prefix, nonce, exclude in
-                try await GatewaySelector.select(at: base, for: caller, prefix: prefix, nonce: nonce, exclude: exclude, get: get)
+                try await GatewaySelector.select(at: base, for: caller, prefix: prefix, nonce: nonce, exclude: exclude, get: ask)
             }
         }
         let origin = URLHelpers.origin(from: base.absoluteString)
