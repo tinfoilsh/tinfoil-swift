@@ -423,15 +423,37 @@ final class GatewayRouterTests: XCTestCase {
     func testOnlyAGetOfTheModelListIsNotSealed() async throws {
         let harness = Harness()
         let router = try harness.router()
-        var withBody = modelList()
-        withBody.httpBody = Data("{}".utf8)
-        var others = [modelList("models/some-model"), modelList("modelsets"), modelList("models/"), modelList(method: "POST"), withBody]
+        var others = [modelList("models/some-model"), modelList("modelsets"), modelList("models/"), modelList(method: "POST")]
         for index in others.indices {
             others[index].setValue("m", forHTTPHeaderField: GatewayRequest.modelHeader)
             _ = try await router.open(others[index])
         }
         XCTAssertTrue(harness.forwarded.isEmpty, "Any other request goes to a replica.")
         XCTAssertEqual(harness.sealedTo.count, others.count)
+    }
+
+    /// A GET to the model list's path that carries a body is not a request
+    /// for the model list. It is handled as any other request, sealed to a
+    /// replica of the model that it names, so a body is never sent unsealed.
+    func testAModelListRequestWithABodyIsSealed() async throws {
+        let harness = Harness()
+        let router = try harness.router()
+        let isRefused = { (error: TinfoilError) -> Bool in if case .configurationError = error { return true }; return false }
+        var request = modelList()
+        request.httpBody = Data(#"{"prompt":"private"}"#.utf8)
+        await assertError(isRefused) { try await router.open(request) }
+
+        request.setValue("m", forHTTPHeaderField: GatewayRequest.modelHeader)
+        _ = try await router.open(request)
+        let sent = try XCTUnwrap(harness.replicas.first { !$0.sent.isEmpty }?.sent.first)
+        XCTAssertEqual(sent.httpBody, request.httpBody, "The body goes to the replica that it is sealed to.")
+        XCTAssertEqual(sent.value(forHTTPHeaderField: GatewayRequest.sealHeader), harness.sealedTo.first)
+
+        var streamed = modelList()
+        streamed.httpBodyStream = InputStream(data: Data("private".utf8))
+        await assertError(isRefused) { try await router.open(streamed) }
+        XCTAssertTrue(harness.forwarded.isEmpty, "No body is sent to the gateway unsealed.")
+        XCTAssertEqual(harness.sealedTo.count, 1)
     }
 
     func testAModelListRequestForAnotherOriginIsRefused() async throws {
