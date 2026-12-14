@@ -40,13 +40,12 @@ struct DocumentFetcher: Sendable {
 
     /// Fetches url as `fetch` does, and also returns the successful response,
     /// whose headers a router attestation fetch reads. The request carries
-    /// headers besides the SDK's own. Without `followingRedirects`, as for a
-    /// request that carries a credential, no redirect is followed: one is a
-    /// network error, and nothing is sent where it points.
+    /// headers besides the SDK's own. A request that carries any, as a
+    /// credential may be among them, follows no redirect: one is a network
+    /// error, and nothing is sent where it points.
     func fetchResponse(
         _ url: URL,
         headers: [String: String] = [:],
-        followingRedirects: Bool = true,
         allowingLoopbackHTTP: Bool = false
     ) async throws -> (body: Data, response: HTTPURLResponse) {
         let loopbackHTTP = allowingLoopbackHTTP && url.scheme?.lowercased() == "http" && URLHelpers.hasLoopbackHost(url)
@@ -65,7 +64,7 @@ struct DocumentFetcher: Sendable {
         configuration.timeoutIntervalForResource = timeout
         configuration.urlCache = nil
         configuration.httpShouldSetCookies = false
-        let redirects = RedirectPolicy(maximumRedirects: followingRedirects ? Self.maximumRedirects : nil)
+        let redirects = RedirectPolicy(maximumRedirects: headers.isEmpty ? Self.maximumRedirects : nil)
         let session = URLSession(configuration: configuration, delegate: redirects, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 

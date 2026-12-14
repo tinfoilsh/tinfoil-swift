@@ -97,11 +97,11 @@ enum GatewaySelector {
     typealias Get = @Sendable (_ url: URL, _ headers: [String: String]) async throws -> (body: Data, response: HTTPURLResponse)
 
     /// The GET that asks a gateway for a replica through fetcher, under the
-    /// bounds of an attestation fetch. The request carries the caller's
-    /// credential, so it follows no redirect.
+    /// bounds of an attestation fetch. The request carries headers, the
+    /// caller's credential among them, so it follows no redirect.
     static func get(through fetcher: DocumentFetcher = DocumentFetcher()) -> Get {
         { url, headers in
-            try await fetcher.fetchResponse(url, headers: headers, followingRedirects: false)
+            try await fetcher.fetchResponse(url, headers: headers)
         }
     }
 
