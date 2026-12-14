@@ -42,7 +42,8 @@ struct GatewayCaller: Equatable, Sendable {
 
 /// The replicas that a gateway named for each caller and that verified,
 /// oldest first. A full table gives up one other caller's replicas for a new
-/// caller, and a caller's full list its oldest replica for a new one.
+/// caller, and a caller's full list its oldest replica for a new one. A
+/// replica that the client stops keeping is dropped for every caller.
 struct GatewayCallerReplicas {
     static let maximumCallers = 1024
     static let maximumReplicas = 64
@@ -68,9 +69,12 @@ struct GatewayCallerReplicas {
         known[caller] = replicas
     }
 
-    mutating func forget(_ replica: GatewayRouter.Replica, for caller: GatewayCaller.Key) {
-        let rest = of(caller).filter { $0 != replica }
-        known[caller] = rest.isEmpty ? nil : rest
+    /// Drops replica from the replicas of every caller.
+    mutating func forget(_ replica: GatewayRouter.Replica) {
+        for (caller, replicas) in known where replicas.contains(replica) {
+            let rest = replicas.filter { $0 != replica }
+            known[caller] = rest.isEmpty ? nil : rest
+        }
     }
 }
 

@@ -19,8 +19,8 @@ final class GatewaySelectionTests: XCTestCase {
     /// A router over a stand-in for a gateway that selects replicas. The
     /// gateway answers the nth request for a replica with the nth of
     /// `answers`, and every later one with the last. Each replica verifies
-    /// unless it is in `broken`, and answers a request as `reply` says, or
-    /// with 204.
+    /// unless its label or its reference is in `broken`, and answers a
+    /// request as `reply` says, or with 204.
     final class SelectingGateway: @unchecked Sendable {
         let clock = ManualClock()
         private let lock = NSLock()
@@ -30,27 +30,34 @@ final class GatewaySelectionTests: XCTestCase {
         private var _nonces: [Data] = []
         private var _fromDocument: [String: Int] = [:]
         private var _fromRelay: [String: Int] = [:]
+        private var _attempts: [GatewayRouter.Replica] = []
         private var _sent: [URLRequest] = []
         private var _forwarded: [URLRequest] = []
         private var _reply: @Sendable (String) -> (Int, [String: String])? = { _ in nil }
-        private var _entry: @Sendable (String) -> CatalogEntry = { CatalogEntry(repo: "tinfoilsh/test", hosts: [$0]) }
+        private var _entry: @Sendable (String, Int) -> CatalogEntry = { label, _ in CatalogEntry(repo: "tinfoilsh/test", hosts: [label]) }
+        private var _beforeAnswer: @Sendable (Int) async -> Void = { _ in }
         private(set) var router: GatewayRouter!
 
         init(
             _ answers: String...,
             pins: [String: (reference: String, attestor: Attestor?)] = [GatewaySelectionTests.model: ("tinfoilsh/test", nil)],
-            secret: String = ""
+            secret: String = "",
+            maximumReplicas: Int = GatewayRouter.maximumReplicas
         ) throws {
             _answers = answers
             router = GatewayRouter(
                 baseURL: GatewaySelectionTests.base,
                 policy: try GatewayPolicy(pins: pins, attestor: Attestor(verifier: FakeVerifier())),
                 source: .gateway({ caller, prefix, nonce, exclude in
-                    self.lock.withLock { () -> GatewaySelection in
+                    let number = self.lock.withLock { () -> Int in
                         self._asked.append(Asked(caller: caller, prefix: prefix, exclude: exclude))
                         self._nonces.append(nonce)
-                        let label = self._answers[min(self._asked.count, self._answers.count) - 1]
-                        return GatewaySelection(label: label, entry: self._entry(label), document: Self.document(of: label, for: nonce))
+                        return self._asked.count
+                    }
+                    await self.beforeAnswer(number)
+                    return self.lock.withLock { () -> GatewaySelection in
+                        let label = self._answers[min(number, self._answers.count) - 1]
+                        return GatewaySelection(label: label, entry: self._entry(label, number), document: Self.document(of: label, for: nonce))
                     }
                 }),
                 forward: { request in
@@ -62,6 +69,7 @@ final class GatewaySelectionTests: XCTestCase {
                     )
                 },
                 secret: secret,
+                maximumReplicas: maximumReplicas,
                 makeReplica: { replica, _ in Replica(replica, of: self) }
             )
         }
@@ -85,10 +93,15 @@ final class GatewaySelectionTests: XCTestCase {
             set { lock.withLock { _reply = newValue } }
         }
         /// What the gateway says that the replica that it labels is verified
-        /// against
-        var entry: @Sendable (String) -> CatalogEntry {
+        /// against, in its nth answer
+        var entry: @Sendable (String, Int) -> CatalogEntry {
             get { lock.withLock { _entry } }
             set { lock.withLock { _entry = newValue } }
+        }
+        /// Runs before the gateway answers its nth request for a replica
+        var beforeAnswer: @Sendable (Int) async -> Void {
+            get { lock.withLock { _beforeAnswer } }
+            set { lock.withLock { _beforeAnswer = newValue } }
         }
         var asked: [Asked] { lock.withLock { _asked } }
         var nonces: [Data] { lock.withLock { _nonces } }
@@ -97,6 +110,8 @@ final class GatewaySelectionTests: XCTestCase {
         var fromDocument: [String: Int] { lock.withLock { _fromDocument } }
         /// How many times each replica was verified by fetching its document
         var fromRelay: [String: Int] { lock.withLock { _fromRelay } }
+        /// The replicas whose verification was attempted, in order
+        var attempts: [GatewayRouter.Replica] { lock.withLock { _attempts } }
         /// The sealed requests, in the order that they were sent
         var sent: [URLRequest] { lock.withLock { _sent } }
         var sealedTo: [String] { sent.map { $0.value(forHTTPHeaderField: GatewayRequest.sealHeader) ?? "" } }
@@ -136,7 +151,8 @@ final class GatewaySelectionTests: XCTestCase {
             private var label: String { replica.host }
 
             private func verify() throws -> VerificationReport {
-                guard !gateway.broken.contains(label) else {
+                gateway.lock.withLock { gateway._attempts.append(replica) }
+                guard gateway.broken.isDisjoint(with: [label, replica.reference]) else {
                     let error = TinfoilError.attestation("\(label) does not verify")
                     lock.withLock {
                         current = nil
@@ -295,6 +311,8 @@ final class GatewaySelectionTests: XCTestCase {
         XCTAssertEqual(gateway.asked.map(\.exclude), [[], ["bad"], ["bad", "worse"]])
         XCTAssertEqual(Set(gateway.nonces).count, 3, "Each request for a replica has a fresh nonce.")
         XCTAssertEqual(gateway.sealedTo, ["good"], "Nothing is sent to a replica that failed verification.")
+        var entries = await gateway.router.replicaVerifications
+        XCTAssertEqual(entries.map(\.host), ["good"], "A replica that fails verification is not kept.")
 
         let never = try SelectingGateway("bad")
         never.broken = ["bad"]
@@ -303,8 +321,8 @@ final class GatewaySelectionTests: XCTestCase {
         }
         XCTAssertEqual(never.asked.count, GatewayRouter.maximumSelections, "The gateway is asked a bounded number of times.")
         XCTAssertTrue(never.sent.isEmpty)
-        let entries = await never.router.replicaVerifications
-        XCTAssertNil(entries.first?.current)
+        entries = await never.router.replicaVerifications
+        XCTAssertTrue(entries.isEmpty)
     }
 
     func testAKnownReplicaThatNoLongerVerifiesIsReplaced() async throws {
@@ -323,6 +341,57 @@ final class GatewaySelectionTests: XCTestCase {
         answered = try await gateway.request("Bearer one", prefix: "prefix")
         XCTAssertEqual(answered, "second")
         XCTAssertEqual(gateway.asked.count, 2, "The replica that was given up is not asked about again.")
+        let entries = await gateway.router.replicaVerifications
+        XCTAssertEqual(entries.map(\.host), ["second"], "A replica that no longer verifies is not kept.")
+    }
+
+    /// A replica that the gateway moves a request to and that fails
+    /// verification is not kept either.
+    func testAReplicaThatARequestIsMovedToAndThatFailsIsNotKept() async throws {
+        let gateway = try SelectingGateway("first")
+        gateway.broken = ["second"]
+        gateway.reply = { $0 == "first" ? (412, [GatewayRequest.sealHeader: "second"]) : nil }
+        await assertError({
+            if case .attestationError = $0 { return $0.message == "following gateway route to enclave second: second does not verify" }
+            return false
+        }) { try await gateway.request("Bearer one", prefix: "") }
+        XCTAssertEqual(gateway.sealedTo, ["first"])
+        let entries = await gateway.router.replicaVerifications
+        XCTAssertEqual(entries.map(\.host), ["first"])
+    }
+
+    // MARK: - Bound on replicas
+
+    /// The router keeps a bounded number of replicas, whichever callers they
+    /// belong to. For one more it gives up the replica that it used least
+    /// recently, for every caller, and a later request for that replica
+    /// verifies it again.
+    func testTheReplicasThatTheRouterKeepsAreBounded() async throws {
+        let bound = 2
+        let gateway = try SelectingGateway("first", "first", "second", "third", "first", maximumReplicas: bound)
+        for credential in ["Bearer one", "Bearer two", "Bearer three"] {
+            _ = try await gateway.request(credential, prefix: "")
+        }
+        var entries = await gateway.router.replicaVerifications
+        XCTAssertEqual(entries.map(\.host), ["first", "second"])
+        XCTAssertEqual(gateway.asked.count, 3)
+
+        let fourth = try await gateway.request("Bearer four", prefix: "")
+        XCTAssertEqual(fourth, "third")
+        entries = await gateway.router.replicaVerifications
+        XCTAssertEqual(entries.map(\.host), ["second", "third"], "The replica used least recently is given up.")
+        XCTAssertEqual(gateway.fromDocument, ["first": 1, "second": 1, "third": 1])
+
+        // Neither caller of the replica that was given up has it any more.
+        for (credential, asked) in [("Bearer one", 5), ("Bearer two", 6)] {
+            let answered = try await gateway.request(credential, prefix: "")
+            XCTAssertEqual(answered, "first")
+            XCTAssertEqual(gateway.asked.count, asked, "\(credential) asks the gateway for a replica again.")
+        }
+        XCTAssertEqual(gateway.fromDocument["first"], 2, "The replica that was given up is verified again, once.")
+        entries = await gateway.router.replicaVerifications
+        XCTAssertEqual(entries.count, bound, "The router never keeps more replicas than its bound.")
+        XCTAssertEqual(entries.map(\.host), ["first", "third"])
     }
 
     func testReverifyMovesOnFromAReplicaThatLosesItsVerification() async throws {
@@ -374,13 +443,13 @@ final class GatewaySelectionTests: XCTestCase {
     /// is verified.
     func testThePolicyIsResolvedFromTheGatewaysAnswer() async throws {
         let unpinned = try SelectingGateway("first", pins: [:])
-        unpinned.entry = { CatalogEntry(repo: "tinfoilsh/x", project: "tinfoil-inference/x", hosts: [$0]) }
+        unpinned.entry = { label, _ in CatalogEntry(repo: "tinfoilsh/x", project: "tinfoil-inference/x", hosts: [label]) }
         _ = try await unpinned.request("Bearer one", prefix: "")
         var entries = await unpinned.router.replicaVerifications
         XCTAssertEqual(entries.map(\.reference), ["tinfoil-inference/x"], "A model without a pin is verified against the project that the gateway names.")
 
         let pinned = try SelectingGateway("first", pins: [Self.model: ("tinfoil-inference/x@v2", nil)])
-        pinned.entry = { CatalogEntry(project: "tinfoil-inference/x", hosts: [$0]) }
+        pinned.entry = { label, _ in CatalogEntry(project: "tinfoil-inference/x", hosts: [label]) }
         _ = try await pinned.request("Bearer one", prefix: "")
         entries = await pinned.router.replicaVerifications
         XCTAssertEqual(entries.map(\.reference), ["tinfoil-inference/x@v2"], "A pinned model is verified against the complete pinned reference.")
@@ -391,14 +460,14 @@ final class GatewaySelectionTests: XCTestCase {
         let isConfiguration = { (error: TinfoilError) -> Bool in if case .configurationError = error { return true }; return false }
         let unpinned = try SelectingGateway("first", pins: [:])
         for entry in [CatalogEntry(repo: "tinfoilsh/x", hosts: ["first"]), CatalogEntry(project: "tinfoil-inference/x@v1", hosts: ["first"]), CatalogEntry(hosts: ["first"])] {
-            unpinned.entry = { _ in entry }
+            unpinned.entry = { _, _ in entry }
             await assertError(isConfiguration) { try await unpinned.request("Bearer one", prefix: "") }
         }
 
         let projectPin = try SelectingGateway("first", pins: [Self.model: ("tinfoil-inference/expected@v1", nil)])
-        projectPin.entry = { CatalogEntry(repo: "tinfoilsh/expected", hosts: [$0]) }
+        projectPin.entry = { label, _ in CatalogEntry(repo: "tinfoilsh/expected", hosts: [label]) }
         await assertError(isConfiguration) { try await projectPin.request("Bearer one", prefix: "") }
-        projectPin.entry = { CatalogEntry(project: "tinfoil-inference/other", hosts: [$0]) }
+        projectPin.entry = { label, _ in CatalogEntry(project: "tinfoil-inference/other", hosts: [label]) }
         await assertError({
             if case .attestationError = $0 {
                 return $0.message == #"model "m": expected project "tinfoil-inference/expected", gateway offered "tinfoil-inference/other""#
@@ -407,7 +476,7 @@ final class GatewaySelectionTests: XCTestCase {
         }) { try await projectPin.request("Bearer one", prefix: "") }
 
         let repositoryPin = try SelectingGateway("first")
-        repositoryPin.entry = { CatalogEntry(repo: "tinfoilsh/other", project: "tinfoil-inference/test", hosts: [$0]) }
+        repositoryPin.entry = { label, _ in CatalogEntry(repo: "tinfoilsh/other", project: "tinfoil-inference/test", hosts: [label]) }
         await assertError({
             if case .attestationError = $0 {
                 return $0.message == #"model "m": expected repository "tinfoilsh/test", gateway offered "tinfoilsh/other""#
@@ -438,12 +507,10 @@ final class GatewaySelectionTests: XCTestCase {
         XCTAssertEqual(known.count, GatewayCallerReplicas.maximumReplicas)
         XCTAssertFalse(known.contains(replica("r")), "A full list gives up its oldest replica.")
         XCTAssertEqual(known.last, replica(String(repeating: "r", count: GatewayCallerReplicas.maximumReplicas + 1)), "A replica that is known is not added again.")
-        selected.forget(replica("rr"), for: one)
-        XCTAssertFalse(selected.of(one).contains(replica("rr")))
-
         let only = GatewayCaller(model: "one", authorization: "").key
-        selected.learn(replica("r"), for: only)
-        selected.forget(replica("r"), for: only)
+        selected.learn(replica("rr"), for: only)
+        selected.forget(replica("rr"))
+        XCTAssertFalse(selected.of(one).contains(replica("rr")), "A replica that is given up is gone from every caller.")
         XCTAssertNil(selected.known[only], "A caller without a replica left takes no place in the table.")
 
         for count in 1...GatewayCallerReplicas.maximumCallers {
