@@ -275,7 +275,7 @@ other version.
 | `Verification.Measurement` | `VerifiedFacts.Measurement` |
 | `ensureVerified()`, `reverify()`, the gateway's `ensureVerified(model:)` returning a `Verification` | the same calls, returning a `VerificationReport` |
 | `current`, the last successful verification, kept after a later failure | `currentVerification`: the report of the verification that requests are bound to now, nil once it has expired or an attestation failure or a key rejection discarded it; and `lastVerificationAttempt`: the most recent attempt, as a `Result<VerificationReport, TinfoilError>?`, so a failure replaces an earlier success |
-| `GatewayHTTPClient.current`, with each replica's last successful `verification` | `GatewayHTTPClient.replicas`, with each replica that the client keeps and has tried, its `current` verification and its `lastAttempt`. With a catalog, failed ones are included; see "Gateway replica selection" for the replicas that the gateway names |
+| `GatewayHTTPClient.current`, with each replica's last successful `verification` | `GatewayHTTPClient.replicas`, with each replica tried, failed ones included, its `current` verification and its `lastAttempt` |
 | — | `GatewayHTTPClient.reverify(model:)`, which verifies again the replica that `ensureVerified(model:)` would return |
 | `onVerificationResult: (Result<Verification, TinfoilError>) -> Void`, called once per verification run | `onVerificationAttempt: (String, Result<VerificationReport, TinfoilError>) -> Void`, called once for every attempt, retries and each router that discovery tries included, with the host that the attempt verified |
 | `VerificationResultCallback` | `VerificationCallback` |
@@ -356,10 +356,8 @@ document that comes with the answer under its own policy before it seals
 anything, and then seals to the replicas that the gateway names for that
 caller. A replica is named by a label, which `ReplicaVerification.host`
 holds and which is not a host to connect to. The client keeps at most 256
-replicas, giving up the one that it used least recently, and, when the
-gateway selects, does not keep a replica that fails verification:
-`replicas` has no entry for it, and `onVerificationAttempt` and the
-request's error report the failure.
+replicas, those that failed verification included, and gives up the one
+that it used least recently, which a later request verifies again.
 
 | 0.9.0 | now |
 |---|---|
