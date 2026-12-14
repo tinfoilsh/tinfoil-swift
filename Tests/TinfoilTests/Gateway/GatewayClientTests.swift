@@ -423,11 +423,20 @@ final class GatewayClientTests: XCTestCase {
 
     /// A replica whose document fails verification is left out of the next
     /// request for one, which has a nonce of its own, and nothing is sealed
-    /// to it.
+    /// to it. Its failed attempt is reported.
     func testAReplicaThatFailsVerificationIsExcludedFromTheNextRequest() async throws {
         let gateway = FakeGateway(labels: ["a.example", "b.example", "c.example"], repo: "tinfoilsh/pinned", serving: "reject")
-        let verifier = FakeVerifier()
-        let client = try pinnedGateway(gateway: gateway, verifier: verifier)
+        let attempts = Recorder<(String, Result<VerificationReport, TinfoilError>)>()
+        let client = try GatewayHTTPClient(
+            options: .init(
+                modelPins: ["pinned": Self.repoPin("tinfoilsh/pinned")],
+                url: URL(string: "https://gw.example/")!,
+                userCacheSecret: "test-secret",
+                onVerificationAttempt: { attempts.record(($0, $1)) }
+            ),
+            get: { try await gateway.get($0, $1) },
+            verifier: { _ in FakeVerifier() }
+        )
         await assertRefusedAttestation(client)
         XCTAssertEqual(
             gateway.exclusions,
@@ -436,8 +445,11 @@ final class GatewayClientTests: XCTestCase {
         )
         XCTAssertEqual(Set(gateway.selections.map { FakeNetwork.nonce($0.url) }).count, gateway.selections.count, "Every request has a fresh nonce.")
         XCTAssertEqual(gateway.asked.count, gateway.selections.count, "A rejected replica's document is not fetched again.")
+        let hosts = ["a.example", "b.example", "c.example"]
+        XCTAssertEqual(attempts.values.map(\.0), hosts + hosts, "Each failed attempt is reported with its replica.")
+        XCTAssertTrue(attempts.values.allSatisfy { $0.1.error != nil })
         let replicas = await client.replicas
-        XCTAssertEqual(replicas.map(\.host), ["a.example", "b.example", "c.example"])
+        XCTAssertEqual(replicas.map(\.host), hosts)
         XCTAssertTrue(replicas.allSatisfy { $0.current == nil && $0.lastAttempt.error != nil })
         await client.close()
     }
