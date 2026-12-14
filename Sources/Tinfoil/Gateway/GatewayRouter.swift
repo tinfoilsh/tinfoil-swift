@@ -486,6 +486,11 @@ actor GatewayRouter {
                 throw TinfoilError.network("gateway kept routing away from the enclave the request was sealed to (last: \(routed))")
             }
             redirects += 1
+            guard GatewaySelector.isLabel(routed) else {
+                throw TinfoilError.configuration(
+                    "following gateway route to enclave \(quotedRouterHost(routed)): the gateway named the replica by an invalid label"
+                )
+            }
             replica = replica.on(routed)
             do {
                 transport = try await verified(replica).transport

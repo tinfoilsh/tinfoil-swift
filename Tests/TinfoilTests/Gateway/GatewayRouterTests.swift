@@ -279,6 +279,25 @@ final class GatewayRouterTests: XCTestCase {
         XCTAssertEqual(harness.sealedTo, ["d.example"])
     }
 
+    /// A reroute names a replica by a label, as the gateway's answer to a
+    /// request for a replica does: a value that is not one, such as the two
+    /// values of a repeated header, is followed nowhere.
+    func testARerouteToAnInvalidLabelIsNotFollowed() async throws {
+        for label in ["a.example, b.example", "a.example/x", "a b", "user@a.example"] {
+            let harness = Harness()
+            harness.respond = { _ in (412, [GatewayRequest.sealHeader: label]) }
+            let router = try harness.router()
+            await assertError({
+                if case .configurationError = $0 {
+                    return $0.message == "following gateway route to enclave \(label): the gateway named the replica by an invalid label"
+                }
+                return false
+            }) { try await router.open(self.chat(prefix: "m")) }
+            XCTAssertEqual(harness.replicas.map(\.replica.host), ["d.example"], "No replica is made for \(label).")
+            XCTAssertEqual(harness.sealedTo, ["d.example"])
+        }
+    }
+
     func testReroutesAreBounded() async throws {
         let harness = Harness()
         let hosts = ["a.example", "b.example", "c.example", "d.example", "e.example"]
