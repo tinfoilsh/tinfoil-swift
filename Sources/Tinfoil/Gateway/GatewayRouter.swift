@@ -403,7 +403,7 @@ actor GatewayRouter {
                     throw error
                 }
                 failure = error
-                selected.forget(replica, for: caller)
+                selected.forget(replica, for: caller.key)
             }
         }
         throw failure ?? TinfoilError.configuration("model \"\(model)\" has no replicas")
@@ -489,7 +489,7 @@ actor GatewayRouter {
             }
             remember(prefix, routed)
             if case .gateway = source {
-                selected.learn(replica, for: caller)
+                selected.learn(replica, for: caller.key)
             }
         }
     }
@@ -507,7 +507,7 @@ actor GatewayRouter {
             let found = try await firstVerified(base, on: Self.rank(hosts, prefix: prefix, first: rerouted[prefix] ?? ""))
             return (found.replica, found.transport)
         case .gateway(let select):
-            let known = selected.of(caller)
+            let known = selected.of(caller.key)
             for label in Self.rank(known.map(\.host), prefix: prefix, first: rerouted[prefix] ?? "") {
                 guard let replica = known.first(where: { $0.host == label }) else {
                     continue
@@ -518,7 +518,7 @@ actor GatewayRouter {
                 } catch {
                     try checkOpen()
                     try Task.checkCancellation()
-                    selected.forget(replica, for: caller)
+                    selected.forget(replica, for: caller.key)
                 }
             }
             return try await selectedReplica(for: caller, prefix: prefix, select: select)
@@ -579,7 +579,7 @@ actor GatewayRouter {
                     continue
                 }
             }
-            selected.learn(replica, for: caller)
+            selected.learn(replica, for: caller.key)
             return (replica, transport)
         }
         throw failure ?? TinfoilError.network("the gateway selected no replica for model \"\(caller.model)\"")

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 #if canImport(FoundationNetworking)
@@ -18,11 +19,25 @@ struct GatewaySelection: Sendable {
 
 /// Who a gateway selects replicas for: the requests for one model under one
 /// `Authorization` header, since a gateway may serve two credentials from
-/// different replicas.
-struct GatewayCaller: Hashable, Sendable {
+/// different replicas. It lasts as long as its request, whose request for a
+/// replica carries the header; what is kept of a caller is its `key`.
+struct GatewayCaller: Equatable, Sendable {
     let model: String
     /// The request's `Authorization` header, or empty without one
     let authorization: String
+
+    /// What a caller's replicas are kept under: the model and a digest of
+    /// the `Authorization` header, so that no credential is kept after the
+    /// request that carried it
+    struct Key: Hashable, Sendable {
+        let model: String
+        /// The SHA-256 digest of the header
+        let credential: Data
+    }
+
+    var key: Key {
+        Key(model: model, credential: Data(SHA256.hash(data: Data(authorization.utf8))))
+    }
 }
 
 /// The replicas that a gateway named for each caller and that verified,
@@ -32,13 +47,13 @@ struct GatewayCallerReplicas {
     static let maximumCallers = 1024
     static let maximumReplicas = 64
 
-    private(set) var known: [GatewayCaller: [GatewayRouter.Replica]] = [:]
+    private(set) var known: [GatewayCaller.Key: [GatewayRouter.Replica]] = [:]
 
-    func of(_ caller: GatewayCaller) -> [GatewayRouter.Replica] {
+    func of(_ caller: GatewayCaller.Key) -> [GatewayRouter.Replica] {
         known[caller] ?? []
     }
 
-    mutating func learn(_ replica: GatewayRouter.Replica, for caller: GatewayCaller) {
+    mutating func learn(_ replica: GatewayRouter.Replica, for caller: GatewayCaller.Key) {
         var replicas = of(caller)
         guard !replicas.contains(replica) else {
             return
@@ -53,7 +68,7 @@ struct GatewayCallerReplicas {
         known[caller] = replicas
     }
 
-    mutating func forget(_ replica: GatewayRouter.Replica, for caller: GatewayCaller) {
+    mutating func forget(_ replica: GatewayRouter.Replica, for caller: GatewayCaller.Key) {
         let rest = of(caller).filter { $0 != replica }
         known[caller] = rest.isEmpty ? nil : rest
     }

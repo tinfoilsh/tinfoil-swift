@@ -429,27 +429,51 @@ final class GatewaySelectionTests: XCTestCase {
     func testCallersAndTheirReplicasAreBounded() {
         var selected = GatewayCallerReplicas()
         let replica = { (host: String) in GatewayRouter.Replica(host: host, reference: "tinfoilsh/test", pinnedModel: Self.model) }
+        let one = caller().key
         for count in 1...GatewayCallerReplicas.maximumReplicas + 1 {
-            selected.learn(replica(String(repeating: "r", count: count)), for: caller())
+            selected.learn(replica(String(repeating: "r", count: count)), for: one)
         }
-        selected.learn(replica("rr"), for: caller())
-        let known = selected.of(caller())
+        selected.learn(replica("rr"), for: one)
+        let known = selected.of(one)
         XCTAssertEqual(known.count, GatewayCallerReplicas.maximumReplicas)
         XCTAssertFalse(known.contains(replica("r")), "A full list gives up its oldest replica.")
         XCTAssertEqual(known.last, replica(String(repeating: "r", count: GatewayCallerReplicas.maximumReplicas + 1)), "A replica that is known is not added again.")
-        selected.forget(replica("rr"), for: caller())
-        XCTAssertFalse(selected.of(caller()).contains(replica("rr")))
+        selected.forget(replica("rr"), for: one)
+        XCTAssertFalse(selected.of(one).contains(replica("rr")))
 
-        let only = GatewayCaller(model: "one", authorization: "")
+        let only = GatewayCaller(model: "one", authorization: "").key
         selected.learn(replica("r"), for: only)
         selected.forget(replica("r"), for: only)
         XCTAssertNil(selected.known[only], "A caller without a replica left takes no place in the table.")
 
         for count in 1...GatewayCallerReplicas.maximumCallers {
-            selected.learn(replica("r"), for: caller(String(repeating: "k", count: count)))
+            selected.learn(replica("r"), for: caller(String(repeating: "k", count: count)).key)
         }
         XCTAssertEqual(selected.known.count, GatewayCallerReplicas.maximumCallers, "A new caller takes the place of one other, not of all.")
-        XCTAssertEqual(selected.of(caller(String(repeating: "k", count: GatewayCallerReplicas.maximumCallers))), [replica("r")])
+        XCTAssertEqual(selected.of(caller(String(repeating: "k", count: GatewayCallerReplicas.maximumCallers)).key), [replica("r")])
+    }
+
+    /// A caller's replicas are kept under a digest of its `Authorization`
+    /// header, so the header is not kept after the request that carried it.
+    func testACallerIsKeptUnderADigestOfItsCredential() {
+        let credential = "Bearer secret-credential"
+        let key = caller(credential).key
+        XCTAssertEqual(key, caller(credential).key)
+        XCTAssertNotEqual(key, caller("Bearer another-credential").key)
+        XCTAssertNotEqual(key, caller().key)
+        XCTAssertNotEqual(key, GatewayCaller(model: "another", authorization: credential).key)
+        XCTAssertEqual(
+            key.credential.map { String(format: "%02x", $0) }.joined(),
+            "a2d4b8d5b254cab9c6965538710115a0263b8367673e1ac490dc469f206f87ff",
+            "The digest is the SHA-256 of the header."
+        )
+
+        var selected = GatewayCallerReplicas()
+        selected.learn(GatewayRouter.Replica(host: "first", reference: "tinfoilsh/test", pinnedModel: Self.model), for: key)
+        var kept = ""
+        dump(selected, to: &kept)
+        XCTAssertFalse(kept.contains("secret-credential"), "The table holds no credential: \(kept)")
+        XCTAssertTrue(kept.contains(Self.model))
     }
 
     // MARK: - The request for a replica
