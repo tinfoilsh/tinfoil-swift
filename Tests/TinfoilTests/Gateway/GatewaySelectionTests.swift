@@ -284,6 +284,39 @@ final class GatewaySelectionTests: XCTestCase {
         XCTAssertNil(sent.value(forHTTPHeaderField: "Expect"), "The client asks for no leave to send its body.")
     }
 
+    /// Two access tokens of one subject share a cache salt and a cache
+    /// prefix, and nothing else: each is its own caller, asks for its own
+    /// replica and is sent as it is.
+    func testTokensOfOneSubjectShareACacheScopeAndNothingElse() async throws {
+        let gateway = try SelectingGateway("first", secret: "test-secret")
+        // Both name the subject test-api-key, with other claims and another
+        // signature.
+        let tokens = [
+            "Bearer eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl",
+            "Bearer eyJhbGciOiJFUzI1NiIsInR5cCI6ImFwcGxpY2F0aW9uL0FUK0pXVCJ9.eyJleHAiOjIsInN1YiI6InRlc3QtYXBpLWtleSJ9.YW5vdGhlciBzaWduYXR1cmU",
+        ]
+        for authorization in tokens {
+            var request = URLRequest(url: URL(string: "v1/chat/completions", relativeTo: Self.base)!)
+            request.httpMethod = "POST"
+            request.httpBody = Data(#"{"model":"m","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}"#.utf8)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(authorization, forHTTPHeaderField: "Authorization")
+            _ = try await gateway.router.open(request)
+        }
+
+        let scopes = try gateway.sent.map { request -> [String] in
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+            return [
+                try XCTUnwrap(body[GatewayRequest.cacheSaltField] as? String),
+                try XCTUnwrap(request.value(forHTTPHeaderField: GatewayRequest.cachePrefixHeader)),
+            ]
+        }
+        XCTAssertEqual(scopes.count, tokens.count)
+        XCTAssertEqual(Set(scopes).count, 1, "Both are sent with the salt and the prefix of their subject.")
+        XCTAssertEqual(gateway.sent.map { $0.value(forHTTPHeaderField: "Authorization") ?? "" }, tokens, "Each is sent under its own token.")
+        XCTAssertEqual(gateway.asked.map(\.caller), tokens.map { caller($0) }, "A renewed token is another caller, whose request for a replica carries the token itself.")
+    }
+
     func testAClientKeepsTheReplicasTheGatewayMovesItTo() async throws {
         let gateway = try SelectingGateway("first")
         gateway.reply = { $0 == "first" ? (412, [GatewayRequest.sealHeader: "second"]) : nil }
