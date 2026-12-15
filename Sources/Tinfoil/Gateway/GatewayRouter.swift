@@ -596,7 +596,14 @@ actor GatewayRouter {
         for _ in 0..<Self.maximumSelections {
             try Task.checkCancellation()
             let nonce = policy.attestor.newNonce()
-            let selection = try await select(caller, prefix, nonce, exclude)
+            let selection: GatewaySelection
+            do {
+                selection = try await select(caller, prefix, nonce, exclude)
+            } catch let refusal as GatewayRefusal {
+                // The gateway's refusal to select another replica does not
+                // replace the failure of the one that it selected before.
+                throw failure ?? refusal
+            }
             try checkOpen()
             let replica = try policy.resolve(caller.model, in: [caller.model: selection.entry]).replica.on(selection.label)
             let transport = try replicaTransport(for: replica)

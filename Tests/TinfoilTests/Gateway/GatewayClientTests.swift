@@ -614,14 +614,14 @@ final class GatewayClientTests: XCTestCase {
 
     /// A client that asks for a replica as it does over the network, with
     /// `StubURLProtocol` in the gateway's place.
-    private func stubbedGateway() throws -> GatewayHTTPClient {
+    private func stubbedGateway(modelPins: [String: ModelPin] = [:]) throws -> GatewayHTTPClient {
         let fetcher = DocumentFetcher {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.protocolClasses = [StubURLProtocol.self]
             return configuration
         }
         return try GatewayHTTPClient(
-            options: .init(url: Self.mount, userCacheSecret: "test-secret"),
+            options: .init(modelPins: modelPins, url: Self.mount, userCacheSecret: "test-secret"),
             get: GatewaySelector.get(through: fetcher),
             verifier: { _ in FakeVerifier() }
         )
@@ -694,6 +694,31 @@ final class GatewayClientTests: XCTestCase {
             XCTAssertEqual(StubURLProtocol.requests.count, 2)
             await client.close()
         }
+    }
+
+    /// A replica that failed verification is the failure of the request, or
+    /// of the verification, even when the gateway then refuses to select
+    /// another.
+    func testAReplicasFailureOutlastsALaterRefusal() async throws {
+        let refusal = Self.refusals[1]
+        StubURLProtocol.serve { request in
+            guard let url = request.url, FakeNetwork.query(url, "exclude") == nil else {
+                return .headed(status: refusal.status, headers: refusal.headers, body: refusal.body)
+            }
+            return .headed(
+                status: 200,
+                headers: [GatewayRequest.sealHeader: "a.example", GatewaySelector.repoHeader: "tinfoilsh/pinned"],
+                body: Data(FakeNetwork.document("reject", for: url).utf8)
+            )
+        }
+        let client = try stubbedGateway(modelPins: ["pinned": Self.repoPin("tinfoilsh/pinned")])
+        await assertRefusedAttestation(client)
+        XCTAssertEqual(
+            StubURLProtocol.requests.map { $0.url.flatMap { FakeNetwork.query($0, "exclude") } },
+            [nil, "a.example", nil, "a.example"],
+            "The gateway refuses each request that leaves the replica out."
+        )
+        await client.close()
     }
 
     /// A redirect in answer to the request for a replica, or any other `3xx`

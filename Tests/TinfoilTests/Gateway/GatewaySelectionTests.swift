@@ -749,6 +749,24 @@ final class GatewaySelectionTests: XCTestCase {
         }
     }
 
+    /// A replica that the gateway selected and that failed verification is
+    /// the failure of the request, or of the verification, whatever the
+    /// gateway answers when it is asked for another.
+    func testARefusalDoesNotReplaceAReplicasFailure() async throws {
+        let gateway = try SelectingGateway("first")
+        gateway.broken = ["first"]
+        let refusal = Self.refusal(503, error: .network("refused", status: 503))
+        gateway.refuse = { number in number.isMultiple(of: 2) ? refusal : nil }
+        let isTheReplicas = { (error: TinfoilError) -> Bool in error == .attestation("first does not verify") }
+
+        await assertError(isTheReplicas) { try await gateway.router.open(self.chat(#"{"model":"m","messages":[]}"#)) }
+        XCTAssertEqual(gateway.asked.map(\.exclude), [[], ["first"]], "The gateway refuses the request that leaves the replica out.")
+
+        await assertError(isTheReplicas) { try await gateway.router.ensureVerified(model: Self.model) }
+        XCTAssertEqual(gateway.asked.map(\.exclude), [[], ["first"], [], ["first"]])
+        XCTAssertTrue(gateway.sent.isEmpty, "Nothing is sealed.")
+    }
+
     /// A verification that no request started has no response that the
     /// gateway's refusal could be: it fails with the error that the refusal
     /// amounts to.
