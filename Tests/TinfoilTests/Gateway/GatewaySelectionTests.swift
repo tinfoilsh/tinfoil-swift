@@ -659,6 +659,37 @@ final class GatewaySelectionTests: XCTestCase {
         XCTAssertTrue(kept.contains(Self.model))
     }
 
+    // MARK: - A request without a model
+
+    private func chat(_ body: String, contentType: String = "application/json") -> URLRequest {
+        var request = URLRequest(url: URL(string: "v1/chat/completions", relativeTo: Self.base)!)
+        request.httpMethod = "POST"
+        request.httpBody = Data(body.utf8)
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer one", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    /// A request that names no model is refused before the gateway is asked
+    /// for a replica.
+    func testARequestThatNamesNoModelAsksTheGatewayNothing() async throws {
+        let gateway = try SelectingGateway("first")
+        var blank = chat(#"{"messages":[]}"#)
+        blank.setValue(" ", forHTTPHeaderField: GatewayRequest.modelHeader)
+        let unnamed = [
+            chat(#"{"messages":[]}"#),
+            chat(#"{"model":7,"messages":[]}"#),
+            chat(#"[{"model":"m"}]"#),
+            chat("model=m", contentType: "text/plain"),
+            blank,
+        ]
+        for request in unnamed {
+            await assertError({ $0 == .configuration("request names no model") }) { try await gateway.router.open(request) }
+        }
+        XCTAssertTrue(gateway.asked.isEmpty, "The gateway receives nothing.")
+        XCTAssertTrue(gateway.attempts.isEmpty)
+    }
+
     // MARK: - The request for a replica
 
     /// A GET that answers with status, headers and body, and records what it

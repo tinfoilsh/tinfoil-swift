@@ -511,6 +511,12 @@ actor GatewayRouter {
     /// for caller, in the same order, and with none of those the replica
     /// that the gateway selects.
     private func candidate(for caller: GatewayCaller, prefix: String) async throws -> (replica: Replica, transport: any GatewayReplica) {
+        // No replica serves a request that names no model, and a gateway
+        // that is asked for one answers as for a model that it does not
+        // serve.
+        guard !caller.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw TinfoilError.configuration("request names no model")
+        }
         switch source {
         case .catalog(let catalog):
             let (hosts, base) = try policy.resolve(caller.model, in: catalog())
