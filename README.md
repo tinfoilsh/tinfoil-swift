@@ -141,7 +141,7 @@ Member names are snake_case, hex is lowercase and times are RFC 3339 in UTC. A f
 
 ### Gateway (experimental)
 
-`GatewayHTTPClient` sends each request through Tinfoil's inference gateway, sealed with EHBP to a verified replica of the model that the request names. It serves the models that are pinned with the `modelPins` option, and a model without a pin only from the `tinfoil-inference` config registry project that the gateway names for it; a request for any other model fails with a configuration error before anything is verified or sealed. The gateway API may change in a later release.
+`GatewayHTTPClient` sends each request through Tinfoil's inference gateway, sealed with EHBP to a verified replica of the model that the request names. It serves the models that are pinned with the `modelPins` option, and a model without a pin only from the `tinfoil-inference` config registry project that the gateway names for it; a request for a model that the gateway serves from anything else fails with a configuration error before anything is verified or sealed. When the gateway itself refuses to select a replica for a request, for example with a `404` for a model that it does not serve, its answer is that request's response, which an `OpenAIClient` reports as an API error. The gateway API may change in a later release.
 
 ```swift
 let gateway = try GatewayHTTPClient(options: .init(

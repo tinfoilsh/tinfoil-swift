@@ -300,10 +300,11 @@ A gateway client serves the models that it has pins for, and a model
 without a pin only from the `tinfoil-inference` config registry project that
 the gateway, or a catalog, names for it, which must be a bare
 `tinfoil-inference/<name>`, without a tag, revision or digest. A request or
-`ensureVerified(model:)` for any other model, including one that the gateway
-starts to serve later, fails with `TinfoilError.configurationError` before
-anything is verified or sealed; a model without a pin is no longer verified
-against the repository that is named for it.
+`ensureVerified(model:)` for a model that they name anything else for,
+including one that the gateway starts to serve later, fails with
+`TinfoilError.configurationError` before anything is verified or sealed; a
+model without a pin is no longer verified against the repository that is
+named for it.
 
 | 0.9.0-rc.6 | now |
 |---|---|
@@ -358,6 +359,14 @@ caller. A replica is named by a label, which `ReplicaVerification.host`
 holds and which is not a host to connect to. The client keeps at most 256
 replicas, those that failed verification included, and gives up the one
 that it used least recently, which a later request verifies again.
+
+When the gateway refuses to select a replica for a request, for example with
+`404` for a model that it does not serve, its answer is that request's
+response, which an `OpenAIClient` reports as an API error, and not a
+`TinfoilError`. `ensureVerified(model:)` and `reverify(model:)` report a
+`404` as a `TinfoilError.configurationError` and any other error status as a
+`TinfoilError.networkError`. A request that names no model fails with
+`TinfoilError.configurationError` before the gateway is asked.
 
 | 0.9.0 | now |
 |---|---|

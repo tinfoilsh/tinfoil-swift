@@ -10,7 +10,9 @@ import FoundationNetworking
 /// refused. A JSON object body that repeats its `model`, `user_cache_secret`
 /// or `cache_salt` member is refused with `TinfoilError.configurationError`
 /// before it is sent, since a server could read a different repeat from the
-/// one that the client routed on.
+/// one that the client routed on. A request that names no model is refused
+/// with `TinfoilError.configurationError` before the gateway is asked for a
+/// replica.
 ///
 /// The gateway selects a caller's first replica of a model, a caller being
 /// the model together with the request's `Authorization` header: the client
@@ -20,6 +22,18 @@ import FoundationNetworking
 /// The client keeps a caller's replicas under a digest of the header, not
 /// the header itself. With the `catalog` option, the client selects among
 /// the catalog's hosts instead.
+///
+/// When the gateway refuses to select a replica for a request, for example
+/// with `404` for a model that it does not serve or with `503` for one
+/// without a healthy replica, its answer is the request's response, as its
+/// refusal of a sealed request is: nothing is verified or sealed, and no
+/// enclave authenticates the answer. An `OpenAIClient` reports it as an API
+/// error. The refusal does not replace the failure of a replica that the
+/// gateway selected for the request before: that request fails with the
+/// replica's `TinfoilError.attestationError`. `ensureVerified(model:)` and
+/// `reverify(model:)`, which have no response, report a `404` as a
+/// `TinfoilError.configurationError` and any other error status as a
+/// `TinfoilError.networkError`.
 ///
 /// A `GET` without a body whose path ends with `/models` asks for the
 /// gateway's model list, which names no model: it is sent to the gateway as
@@ -298,7 +312,8 @@ public struct GatewayOptions: Sendable {
     /// namespace under the same name. A model without a pin is served only
     /// from the `tinfoil-inference` config registry project that the gateway,
     /// or the catalog, names for it, which its replicas are verified against;
-    /// a request for any other model fails with
+    /// a request for a model that they name anything else for, or that the
+    /// catalog lacks, fails with
     /// `TinfoilError.configurationError` before anything is verified or
     /// sealed.
     public var modelPins: [String: ModelPin]
