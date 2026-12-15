@@ -10,9 +10,9 @@ import FoundationNetworking
 /// refused. A JSON object body that repeats its `model`, `user_cache_secret`
 /// or `cache_salt` member is refused with `TinfoilError.configurationError`
 /// before it is sent, since a server could read a different repeat from the
-/// one that the client routed on. A request that names no model is refused
-/// with `TinfoilError.configurationError` before the gateway is asked for a
-/// replica.
+/// one that the client routed on. A request that names no model, other than
+/// one for the model list, is refused with `TinfoilError.configurationError`
+/// before the gateway is asked for a replica.
 ///
 /// The gateway selects a caller's first replica of a model, a caller being
 /// the model together with the request's `Authorization` header: the client
@@ -312,8 +312,8 @@ public struct GatewayOptions: Sendable {
     /// namespace under the same name. A model without a pin is served only
     /// from the `tinfoil-inference` config registry project that the gateway,
     /// or the catalog, names for it, which its replicas are verified against;
-    /// a request for a model that they name anything else for, or that the
-    /// catalog lacks, fails with
+    /// a request for a model without a pin that they name anything else for,
+    /// or for a model that the catalog lacks, fails with
     /// `TinfoilError.configurationError` before anything is verified or
     /// sealed.
     public var modelPins: [String: ModelPin]
