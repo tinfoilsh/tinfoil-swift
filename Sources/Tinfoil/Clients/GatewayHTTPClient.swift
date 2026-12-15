@@ -313,11 +313,14 @@ public struct GatewayOptions: Sendable {
     /// to keep it stable. A non-empty `user_cache_secret` string in a
     /// request's JSON body overrides it, so that a server can scope the cache
     /// to each end user. In a request with an `application/json` object body,
-    /// the secret is replaced by a salt derived from it and the API key; any
+    /// the secret is replaced by a salt derived from it and an identity; any
     /// other body is sent as written, sealed to the verified replica. Use an
     /// opaque random value, not a raw user ID or API key: the gateway sees a
     /// cache prefix keyed on it, and could test guesses of a guessable secret
-    /// and then of the prompt.
+    /// and then of the prompt. The identity is the request's Bearer
+    /// credential, or the subject of a credential that is an access token (a
+    /// JWT of the type `at+jwt`), which the client reads without verifying
+    /// the token, so that a caller keeps its cache when its token is renewed.
     public var userCacheSecret: String?
     /// Called with each replica's verified facts before its keys are used;
     /// throw to reject it, and the next

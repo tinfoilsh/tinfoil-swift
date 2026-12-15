@@ -18,9 +18,17 @@ enum GatewayRequest {
     static let modelsSuffix = "/models"
 
     // The salt and the cache-prefix key are derived from the secret and the
-    // API key under these labels, as every SDK derives them.
+    // caller's identity under these labels, as every SDK derives them.
     private static let cacheSaltDomainTag = "tinfoil/client-cache-salt/v2"
     private static let cacheRouteDomainTag = "tinfoil/client-cache-route/v3"
+
+    // An access token is a JWT of accessTokenParts parts whose header names
+    // the type accessTokenType, with or without mediaTypePrefix.
+    private static let accessTokenParts = 3
+    private static let accessTokenType = "at+jwt"
+    private static let mediaTypePrefix = "application/"
+    // Standard base64 pads its text to a multiple of this many characters.
+    private static let base64BlockCharacters = 4
 
     /// Returns request ready to route. A POST with a JSON object body gets the
     /// model header from its `model` member, unless the caller set one, and,
@@ -115,11 +123,11 @@ enum GatewayRequest {
         guard !secret.isEmpty else {
             return members.body
         }
-        let apiKey = Data(bearerCredential(request.value(forHTTPHeaderField: "Authorization") ?? "").utf8)
-        let salt = derive(secret: secret, apiKey: apiKey, tag: cacheSaltDomainTag)
+        let identity = Data(cacheIdentity(bearerCredential(request.value(forHTTPHeaderField: "Authorization") ?? "")).utf8)
+        let salt = derive(secret: secret, identity: identity, tag: cacheSaltDomainTag)
         request.setValue(nil, forHTTPHeaderField: cachePrefixHeader)
         if let input = GatewayCachePrefix.input(path: path, members: members) {
-            let key = SymmetricKey(data: derive(secret: secret, apiKey: apiKey, tag: cacheRouteDomainTag))
+            let key = SymmetricKey(data: derive(secret: secret, identity: identity, tag: cacheRouteDomainTag))
             let prefix = HMAC<SHA256>.authenticationCode(for: input, using: key)
             request.setValue(prefix.map { String(format: "%02x", $0) }.joined(), forHTTPHeaderField: cachePrefixHeader)
         }
@@ -134,10 +142,10 @@ enum GatewayRequest {
         )
     }
 
-    private static func derive(secret: String, apiKey: Data, tag: String) -> Data {
+    private static func derive(secret: String, identity: Data, tag: String) -> Data {
         let key = HKDF<SHA256>.deriveKey(
             inputKeyMaterial: SymmetricKey(data: Data(secret.utf8)),
-            salt: apiKey,
+            salt: identity,
             info: Data(tag.utf8),
             outputByteCount: SHA256.byteCount
         )
@@ -154,6 +162,49 @@ enum GatewayRequest {
             return ""
         }
         return trimmed[trimmed.index(after: space)...].trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Whom the cache salt and the cache prefix of a request with credential
+    /// are derived for: the subject of an access token, so that a caller
+    /// keeps both when its token is renewed, as it does behind Tinfoil's
+    /// inference router, and the credential itself otherwise. Nothing in the
+    /// token is verified, and the subject authorizes nothing: the replica
+    /// verifies the token before it serves the request.
+    private static func cacheIdentity(_ credential: String) -> String {
+        let parts = credential.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == accessTokenParts,
+              let signature = base64URLDecoded(parts[2]), !signature.isEmpty,
+              let type = tokenMember(parts[0], "typ")?.lowercased(),
+              type == accessTokenType || type == mediaTypePrefix + accessTokenType,
+              let subject = tokenMember(parts[1], "sub"), !subject.isEmpty
+        else {
+            return credential
+        }
+        return subject
+    }
+
+    /// The string member name of the JSON object that part encodes in
+    /// unpadded base64url, or nil when part encodes no such object or the
+    /// object has no such string
+    private static func tokenMember(_ part: Substring, _ name: String) -> String? {
+        guard let decoded = base64URLDecoded(part) else {
+            return nil
+        }
+        return JSONObjectMembers(decoded)?.string(name)
+    }
+
+    /// The bytes that text encodes in unpadded base64url, or nil
+    private static func base64URLDecoded(_ text: Substring) -> Data? {
+        // The standard alphabet's two other characters and its padding are
+        // not base64url.
+        guard !text.contains(where: { "+/=".contains($0) }) else {
+            return nil
+        }
+        let standard = text
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let padding = (base64BlockCharacters - standard.utf8.count % base64BlockCharacters) % base64BlockCharacters
+        return Data(base64Encoded: standard + String(repeating: "=", count: padding))
     }
 
     /// The media type, lowercased, and its parameters, or nil for a header

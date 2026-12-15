@@ -1,4 +1,5 @@
 import XCTest
+import CryptoKit
 import Foundation
 @testable import Tinfoil
 
@@ -12,6 +13,13 @@ final class GatewayCachePrefixTests: XCTestCase {
     private static let salt = "DpKycpNLBpMrAyjpNCVBx66rSpZVwsZJPz5Ty66bBy8"
     private static let chatPath = "/v1/chat/completions"
     private static let specBody = #"{"model":"test-model","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}"#
+    /// The cache prefix of `specBody` under `secret` and `authorization`
+    private static let specPrefix = "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0"
+    /// The parts of an access token whose subject is the credential of
+    /// `authorization`
+    private static let tokenHeader = #"{"alg":"ES256","typ":"at+jwt"}"#
+    private static let tokenPayload = #"{"sub":"test-api-key"}"#
+    private static let tokenSignature = "c2lnbmF0dXJl"
     private static let long = String(repeating: "x", count: GatewayCachePrefix.minimumPromptBytes)
     private static let tool = #"[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]"#
 
@@ -60,12 +68,48 @@ final class GatewayCachePrefixTests: XCTestCase {
         #"{"model":"test-model","tools":\#(tools),"messages":[{"role":"system","content":"\#(system)"},{"role":"user","content":"\#(user)"}\#(rest)]}"#
     }
 
+    private func base64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    /// header and payload, each in unpadded base64url, and a third part that
+    /// is taken as it is
+    private func token(
+        header: String = GatewayCachePrefixTests.tokenHeader,
+        payload: String = GatewayCachePrefixTests.tokenPayload,
+        signature: String = GatewayCachePrefixTests.tokenSignature
+    ) -> String {
+        "\(base64URL(Data(header.utf8))).\(base64URL(Data(payload.utf8))).\(signature)"
+    }
+
+    /// The cache salt and the cache prefix of `specBody` under `secret` for
+    /// identity, derived here and not by the client
+    private func specScope(of identity: String) throws -> (salt: String, prefix: String) {
+        func derive(_ info: String) -> SymmetricKey {
+            HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: Data(Self.secret.utf8)),
+                salt: Data(identity.utf8),
+                info: Data(info.utf8),
+                outputByteCount: SHA256.byteCount
+            )
+        }
+        let bytes = try XCTUnwrap(input(Self.specBody))
+        let prefix = HMAC<SHA256>.authenticationCode(for: bytes, using: derive("tinfoil/client-cache-route/v3"))
+        return (
+            base64URL(derive("tinfoil/client-cache-salt/v2").withUnsafeBytes { Data($0) }),
+            prefix.map { String(format: "%02x", $0) }.joined()
+        )
+    }
+
     // MARK: - Vectors
 
     func testTheSpecificationsVector() throws {
         let scoped = try scope(Self.specBody)
         XCTAssertEqual(scoped.salt, Self.salt)
-        XCTAssertEqual(scoped.prefix, "bb740d0959bbedefd64313c549e35475238b35a15920b0e05745a5e7a1895ec0")
+        XCTAssertEqual(scoped.prefix, Self.specPrefix)
         XCTAssertEqual(
             try input(Self.specBody),
             [0, 0, 0, 4] + Array("spec".utf8) + [0, 0, 0, 0] + [0, 0, 0, 0] + [0, 0, 0, 9, 0, 0, 0, 5] + Array("hello".utf8)
@@ -229,6 +273,76 @@ final class GatewayCachePrefixTests: XCTestCase {
             XCTAssertNotNil(other.prefix)
             XCTAssertNotEqual(other.prefix, base.prefix)
             XCTAssertNotEqual(other.salt, base.salt)
+        }
+    }
+
+    // MARK: - Identity
+
+    /// The cache salt and the cache prefix are derived for the subject of an
+    /// access token, so that a renewed token keeps both. The fixed values are
+    /// the client specification's.
+    func testAnAccessTokensSubjectScopesTheCache() throws {
+        let subject = try specScope(of: "test-api-key")
+        XCTAssertEqual(subject.salt, Self.salt, "The derivation that these tests repeat is the client's.")
+        XCTAssertEqual(subject.prefix, Self.specPrefix)
+
+        let tokens = [
+            "the type at+jwt": "eyJhbGciOiJFUzI1NiIsInR5cCI6ImF0K2p3dCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkiLCJleHAiOjF9.c2lnbmF0dXJl",
+            "the type application/AT+JWT, other claims and another signature":
+                "eyJhbGciOiJFUzI1NiIsInR5cCI6ImFwcGxpY2F0aW9uL0FUK0pXVCJ9.eyJleHAiOjIsInN1YiI6InRlc3QtYXBpLWtleSJ9.YW5vdGhlciBzaWduYXR1cmU",
+            "another signature alone": token(signature: "YW5vdGhlcg"),
+        ]
+        for (name, token) in tokens {
+            let scoped = try scope(Self.specBody, authorization: "Bearer \(token)")
+            XCTAssertEqual(scoped.salt, Self.salt, "\(name): the salt of the subject")
+            XCTAssertEqual(scoped.prefix, Self.specPrefix, "\(name): the prefix of the subject")
+        }
+
+        // The payload of this subject needs both characters that base64url
+        // has of its own.
+        let other = "org?id>42"
+        let otherToken = token(payload: #"{"sub":"\#(other)"}"#)
+        XCTAssertTrue(otherToken.contains("-") && otherToken.contains("_"), otherToken)
+        let ofKey = try scope(Self.specBody, authorization: "Bearer \(other)")
+        let ofToken = try scope(Self.specBody, authorization: "Bearer \(otherToken)")
+        XCTAssertNotEqual(ofToken.salt, Self.salt)
+        XCTAssertEqual(ofToken.salt, ofKey.salt, "Another subject scopes its own cache.")
+        XCTAssertEqual(ofToken.prefix, ofKey.prefix, "Another subject routes on its own prefix.")
+    }
+
+    /// A credential that is not an access token is the identity itself,
+    /// whatever subject it names.
+    func testACredentialThatIsNoAccessTokenScopesTheCacheItself() throws {
+        let typedJWT = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0LWFwaS1rZXkifQ.c2lnbmF0dXJl"
+        XCTAssertEqual(
+            try scope(Self.specBody, authorization: "Bearer \(typedJWT)").salt,
+            "wS6mF4GzU9UiBmthT1fFGDhL0PAgBaPW2pGIs1BID9k",
+            "A token of the type JWT is a credential like any other."
+        )
+
+        let credentials = [
+            "a type that is not at+jwt": typedJWT,
+            "an empty third part": token(signature: ""),
+            "a third part that is not base64url": token(signature: Self.tokenSignature + "*"),
+            "a third part in the standard alphabet": token(signature: "c2ln+/+/"),
+            "a padded third part": token(signature: "c2k="),
+            "two parts": String(token(signature: "").dropLast()),
+            "four parts": token(signature: "\(Self.tokenSignature).\(Self.tokenSignature)"),
+            "a header that is not JSON": token(header: "not JSON"),
+            "a header without a type": token(header: #"{"alg":"ES256"}"#),
+            "a type under another name": token(header: #"{"TYP":"at+jwt"}"#),
+            "a type that only starts as at+jwt": token(header: #"{"typ":"at+jwt+more"}"#),
+            "a payload without a subject": token(payload: #"{"exp":1}"#),
+            "an empty subject": token(payload: #"{"sub":""}"#),
+            "a subject that is not a string": token(payload: #"{"sub":7}"#),
+            "a payload that is not an object": token(payload: #"["sub"]"#),
+        ]
+        for (name, credential) in credentials {
+            let scoped = try scope(Self.specBody, authorization: "Bearer \(credential)")
+            let itself = try specScope(of: credential)
+            XCTAssertEqual(scoped.salt, itself.salt, "\(name): the salt of the credential itself")
+            XCTAssertEqual(scoped.prefix, itself.prefix, "\(name): the prefix of the credential itself")
+            XCTAssertNotEqual(scoped.salt, Self.salt, "\(name): not the salt of the subject")
         }
     }
 
