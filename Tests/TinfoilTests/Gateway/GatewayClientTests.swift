@@ -596,6 +596,144 @@ final class GatewayClientTests: XCTestCase {
         await client.close()
     }
 
+    // MARK: - The gateway's refusal
+
+    /// What a stand-in gateway refuses a request for a replica with
+    private static let refusals: [(status: Int, headers: [String: String], body: Data)] = [
+        (
+            404,
+            ["Content-Type": "application/json"],
+            Data(#"{"error":{"message":"the model is not served","type":"invalid_request_error","code":"model_not_found"}}"#.utf8)
+        ),
+        (
+            503,
+            ["Content-Type": "application/json", "Retry-After": "7"],
+            Data(#"{"error":{"message":"no healthy replica","type":"server_error","code":"unavailable"}}"#.utf8)
+        ),
+    ]
+
+    /// A client that asks for a replica as it does over the network, with
+    /// `StubURLProtocol` in the gateway's place.
+    private func stubbedGateway() throws -> GatewayHTTPClient {
+        let fetcher = DocumentFetcher {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StubURLProtocol.self]
+            return configuration
+        }
+        return try GatewayHTTPClient(
+            options: .init(url: Self.mount, userCacheSecret: "test-secret"),
+            get: GatewaySelector.get(through: fetcher),
+            verifier: { _ in FakeVerifier() }
+        )
+    }
+
+    /// The gateway's refusal to select a replica for a request comes back as
+    /// that request's response, with its status, headers and body. It is no
+    /// error of the SDK, and the request itself is never sent.
+    func testTheGatewaysRefusalToSelectIsTheRequestsResponse() async throws {
+        for refusal in Self.refusals {
+            StubURLProtocol.serve { _ in .headed(status: refusal.status, headers: refusal.headers, body: refusal.body) }
+            let client = try stubbedGateway()
+            var request = chat("m", through: client)
+            request.setValue("Bearer key", forHTTPHeaderField: "Authorization")
+
+            let (data, response) = try await client.data(for: request)
+            XCTAssertEqual(response.statusCode, refusal.status)
+            XCTAssertEqual(data, refusal.body)
+            for (name, value) in refusal.headers {
+                XCTAssertEqual(response.value(forHTTPHeaderField: name), value, name)
+            }
+            XCTAssertEqual(response.url?.absoluteString, "https://gw.example/mount/chat/completions", "The response is the request's.")
+
+            let asked = StubURLProtocol.requests
+            XCTAssertEqual(asked.map(\.url?.path), ["/mount/replica-attestation"], "Only the request for a replica reaches the gateway.")
+            XCTAssertEqual(asked.first?.value(forHTTPHeaderField: "Authorization"), "Bearer key")
+            let replicas = await client.replicas
+            XCTAssertTrue(replicas.isEmpty, "No replica is verified.")
+            await client.close()
+        }
+    }
+
+    /// Through an `OpenAIClient` the refusal is the API error that the
+    /// gateway answered with, not an error of the SDK.
+    func testAnOpenAIClientReportsTheGatewaysRefusalAsAnAPIError() async throws {
+        let refusal = Self.refusals[0]
+        StubURLProtocol.serve { _ in .headed(status: refusal.status, headers: refusal.headers, body: refusal.body) }
+        let client = try stubbedGateway()
+        do {
+            _ = try await OpenAIClient(httpClient: client, apiKey: "key").chats(
+                query: ChatQuery(messages: [.user(.init(content: .string("hello")))], model: "m")
+            )
+            XCTFail("the gateway's \(refusal.status) should be reported")
+        } catch {
+            let reported = try XCTUnwrap(error as? APIErrorResponse, "\(error)")
+            XCTAssertEqual(reported.error.code, "model_not_found")
+            XCTAssertEqual(reported.error.message, "the model is not served")
+        }
+        XCTAssertEqual(StubURLProtocol.requests.map(\.url?.path), ["/mount/replica-attestation"])
+        await client.close()
+    }
+
+    /// A verification that no request started has no response: it reports
+    /// the gateway's `404` as a configuration error and any other error
+    /// status as a network error.
+    func testAVerificationReportsTheGatewaysRefusalAsAnError() async throws {
+        for refusal in Self.refusals {
+            StubURLProtocol.serve { _ in .headed(status: refusal.status, headers: refusal.headers, body: refusal.body) }
+            let client = try stubbedGateway()
+            for ensuring in [true, false] {
+                do {
+                    _ = try await ensuring ? client.ensureVerified(model: "m") : client.reverify(model: "m")
+                    XCTFail("a verification should fail on \(refusal.status)")
+                } catch TinfoilError.configurationError(let failure) where refusal.status == 404 {
+                    XCTAssertEqual(failure.message, #"model "m" is not served by the gateway"#)
+                } catch TinfoilError.networkError(let failure) where refusal.status != 404 {
+                    XCTAssertEqual(failure.status, refusal.status)
+                }
+            }
+            XCTAssertEqual(StubURLProtocol.requests.count, 2)
+            await client.close()
+        }
+    }
+
+    /// A redirect in answer to the request for a replica, or any other `3xx`
+    /// answer, is no answer to pass on: the request fails with a network
+    /// error.
+    func testARedirectOfTheRequestForAReplicaFailsTheRequest() async throws {
+        let replies: [StubURLProtocol.Reply] = [
+            .redirect(to: URL(string: "https://gw.example/mount/elsewhere")!),
+            .headed(status: 300, headers: Self.refusals[0].headers, body: Self.refusals[0].body),
+        ]
+        for reply in replies {
+            StubURLProtocol.serve { _ in reply }
+            let client = try stubbedGateway()
+            do {
+                _ = try await client.data(for: chat("m", through: client))
+                XCTFail("a 3xx answer should fail the request")
+            } catch TinfoilError.networkError {
+            }
+            XCTAssertEqual(StubURLProtocol.requests.count, 1, "Nothing is sent to a redirect's target.")
+            await client.close()
+        }
+    }
+
+    /// A request that names no model is refused before anything reaches the
+    /// gateway.
+    func testARequestThatNamesNoModelIsRefusedBeforeTheGateway() async throws {
+        StubURLProtocol.serve { _ in .response(status: 200, body: Data()) }
+        let client = try stubbedGateway()
+        var request = chat("m", through: client)
+        request.httpBody = Data(#"{"messages":[]}"#.utf8)
+        do {
+            _ = try await client.data(for: request)
+            XCTFail("a request that names no model should be refused")
+        } catch TinfoilError.configurationError(let failure) {
+            XCTAssertEqual(failure.message, "request names no model")
+        }
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty, "The gateway receives nothing.")
+        await client.close()
+    }
+
     // MARK: - Live
 
     /// One snapshot of the live gateway's catalog. A test pins the models

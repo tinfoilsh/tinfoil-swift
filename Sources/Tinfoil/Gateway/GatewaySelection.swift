@@ -82,6 +82,34 @@ struct GatewayCallerReplicas {
     }
 }
 
+/// The gateway's answer, with a client or server error status, to a request
+/// for a replica. For a caller's request it is the gateway's answer to that
+/// request, as its refusal of a sealed request is, and `error` is what it
+/// amounts to for a verification that no request started. No enclave
+/// authenticates it.
+struct GatewayRefusal: Error {
+    let response: HTTPURLResponse
+    let body: Data
+    let error: TinfoilError
+
+    /// The gateway's answer as the response to request: its status, its
+    /// headers and its body
+    func answer(to request: URLRequest) -> RecoverableResponse {
+        let headers = response.allHeaderFields.reduce(into: [String: String]()) { headers, field in
+            if let name = field.key as? String, let value = field.value as? String {
+                headers[name] = value
+            }
+        }
+        let answered = request.url.flatMap {
+            HTTPURLResponse(url: $0, statusCode: response.statusCode, httpVersion: nil, headerFields: headers)
+        }
+        return RecoverableResponse(response: answered ?? response, recoveryToken: nil, body: AsyncThrowingStream { continuation in
+            continuation.yield(body)
+            continuation.finish()
+        })
+    }
+}
+
 /// Asks a gateway to select a replica:
 /// `GET {gateway URL}/replica-attestation?nonce={hex}[&exclude={labels}]`.
 enum GatewaySelector {
@@ -97,7 +125,8 @@ enum GatewaySelector {
     )
 
     /// A GET of url with the given request headers, which returns the body
-    /// and the response of a `2xx` reply and throws for any other
+    /// and the response of a `2xx` reply, or of one with a client or server
+    /// error status, and throws for any other
     typealias Get = @Sendable (_ url: URL, _ headers: [String: String]) async throws -> (body: Data, response: HTTPURLResponse)
 
     /// The GET that asks a gateway for a replica through fetcher, under the
@@ -105,7 +134,7 @@ enum GatewaySelector {
     /// caller's credential among them, so it follows no redirect.
     static func get(through fetcher: DocumentFetcher = DocumentFetcher()) -> Get {
         { url, headers in
-            try await fetcher.fetchResponse(url, headers: headers)
+            try await fetcher.fetchResponse(url, headers: headers, returningErrorAnswers: true)
         }
     }
 
@@ -132,10 +161,12 @@ enum GatewaySelector {
     /// prefix, leaving out the replicas labeled in exclude, and returns its
     /// answer for nonce. The request carries the model, and the credential
     /// and the cache prefix when the caller's request has them, since the
-    /// gateway selects as it routes a request with these headers. A model
-    /// that the gateway does not serve is a configuration error, and any
-    /// other failure, a redirect included, a network error, except the
-    /// caller's cancellation.
+    /// gateway selects as it routes a request with these headers. An answer
+    /// with a client or server error status is thrown as a `GatewayRefusal`,
+    /// whose error is a configuration error for a model that the gateway
+    /// does not serve and a network error for any other status. Any other
+    /// failure, a redirect included, is a network error, except the caller's
+    /// cancellation.
     static func select(
         at base: URL,
         for caller: GatewayCaller,
@@ -151,11 +182,17 @@ enum GatewaySelector {
         if !prefix.isEmpty {
             headers[GatewayRequest.cachePrefixHeader] = prefix
         }
-        let answer: (body: Data, response: HTTPURLResponse)
-        do {
-            answer = try await get(url(base, nonce: nonce, exclude: exclude), headers)
-        } catch TinfoilError.networkError(let failure) where failure.status == notFound {
-            throw TinfoilError.configuration("model \"\(caller.model)\" is not served by the gateway")
+        let asked = try url(base, nonce: nonce, exclude: exclude)
+        let answer = try await get(asked, headers)
+        let status = answer.response.statusCode
+        if DocumentFetcher.errorStatuses.contains(status) {
+            throw GatewayRefusal(
+                response: answer.response,
+                body: answer.body,
+                error: status == notFound
+                    ? .configuration("model \"\(caller.model)\" is not served by the gateway")
+                    : DocumentFetcher.statusError(asked, status: status)
+            )
         }
         guard let label = answer.response.value(forHTTPHeaderField: GatewayRequest.sealHeader), !label.isEmpty else {
             throw TinfoilError.network("the gateway's answer names no replica: missing \(GatewayRequest.sealHeader) header")

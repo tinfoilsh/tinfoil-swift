@@ -112,6 +112,39 @@ final class AttestationFetcherTests: XCTestCase {
         await assertFetchError({ try await self.fetcher().fetch(self.documentURL) }, containing: "503", status: 503)
     }
 
+    /// A fetch that is asked to returns an answer with a client or server
+    /// error status as it returns a successful one, under the same bound.
+    func testReturnsAnErrorAnswerOnlyWhenAsked() async throws {
+        let headers = ["Authorization": "Bearer key"]
+        for status in [404, 503] {
+            StubURLProtocol.serve { _ in .headed(status: status, headers: ["Retry-After": "7"], body: Data("refused".utf8)) }
+
+            let (body, response) = try await fetcher().fetchResponse(documentURL, headers: headers, returningErrorAnswers: true)
+            XCTAssertEqual(response.statusCode, status)
+            XCTAssertEqual(response.value(forHTTPHeaderField: "Retry-After"), "7")
+            XCTAssertEqual(body, Data("refused".utf8))
+
+            await assertFetchError(
+                { try await self.fetcher().fetchResponse(self.documentURL, headers: headers).body },
+                containing: "\(status)",
+                status: status
+            )
+        }
+
+        StubURLProtocol.serve { _ in .response(status: 300, body: Data("choices".utf8)) }
+        await assertFetchError(
+            { try await self.fetcher().fetchResponse(self.documentURL, headers: headers, returningErrorAnswers: true).body },
+            containing: "300",
+            status: 300
+        )
+
+        StubURLProtocol.serve { _ in .response(status: 503, body: Data(repeating: 0x61, count: 16)) }
+        await assertFetchError(
+            { try await self.fetcher(maximumBodyBytes: 15).fetchResponse(self.documentURL, headers: headers, returningErrorAnswers: true).body },
+            containing: "exceeds 15 bytes"
+        )
+    }
+
     func testKeepsTheNetworkError() async {
         StubURLProtocol.serve { _ in .failure(URLError(.notConnectedToInternet)) }
 

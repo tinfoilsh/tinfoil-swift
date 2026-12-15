@@ -18,9 +18,10 @@ final class GatewaySelectionTests: XCTestCase {
 
     /// A router over a stand-in for a gateway that selects replicas. The
     /// gateway answers the nth request for a replica with the nth of
-    /// `answers`, and every later one with the last. Each replica verifies
-    /// unless its label or its reference is in `broken`, and answers a
-    /// request as `reply` says, or with 204.
+    /// `answers`, and every later one with the last, unless `refuse` gives a
+    /// refusal for it. Each replica verifies unless its label or its
+    /// reference is in `broken`, and answers a request as `reply` says, or
+    /// with 204.
     final class SelectingGateway: @unchecked Sendable {
         let clock = ManualClock()
         private let lock = NSLock()
@@ -36,6 +37,7 @@ final class GatewaySelectionTests: XCTestCase {
         private var _reply: @Sendable (String) -> (Int, [String: String])? = { _ in nil }
         private var _entry: @Sendable (String, Int) -> CatalogEntry = { label, _ in CatalogEntry(repo: "tinfoilsh/test", hosts: [label]) }
         private var _beforeAnswer: @Sendable (Int) async -> Void = { _ in }
+        private var _refuse: @Sendable (Int) -> GatewayRefusal? = { _ in nil }
         private(set) var router: GatewayRouter!
 
         init(
@@ -55,6 +57,9 @@ final class GatewaySelectionTests: XCTestCase {
                         return self._asked.count
                     }
                     await self.beforeAnswer(number)
+                    if let refusal = self.refuse(number) {
+                        throw refusal
+                    }
                     return self.lock.withLock { () -> GatewaySelection in
                         let label = self._answers[min(number, self._answers.count) - 1]
                         return GatewaySelection(label: label, entry: self._entry(label, number), document: Self.document(of: label, for: nonce))
@@ -102,6 +107,12 @@ final class GatewaySelectionTests: XCTestCase {
         var beforeAnswer: @Sendable (Int) async -> Void {
             get { lock.withLock { _beforeAnswer } }
             set { lock.withLock { _beforeAnswer = newValue } }
+        }
+        /// What the gateway refuses its nth request for a replica with, or
+        /// nil to answer it
+        var refuse: @Sendable (Int) -> GatewayRefusal? {
+            get { lock.withLock { _refuse } }
+            set { lock.withLock { _refuse = newValue } }
         }
         var asked: [Asked] { lock.withLock { _asked } }
         var nonces: [Data] { lock.withLock { _nonces } }
@@ -690,14 +701,118 @@ final class GatewaySelectionTests: XCTestCase {
         XCTAssertTrue(gateway.attempts.isEmpty)
     }
 
+    // MARK: - The gateway's refusal
+
+    /// The gateway's refusal of a request for a replica, as
+    /// `GatewaySelector.select` throws it, which amounts to error for a
+    /// verification that no request started
+    private static func refusal(_ status: Int, error: TinfoilError) -> GatewayRefusal {
+        GatewayRefusal(
+            response: HTTPURLResponse(
+                url: URL(string: "replica-attestation?nonce=00", relativeTo: base)!,
+                statusCode: status,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json", "Retry-After": "7"]
+            )!,
+            body: Data(#"{"error":{"message":"refused","type":"server_error"}}"#.utf8),
+            error: error
+        )
+    }
+
+    /// The gateway's refusal to select a replica for a request is its answer
+    /// to that request: its status, its headers and its body are the
+    /// request's response, and nothing is verified or sealed.
+    func testTheGatewaysRefusalIsTheRequestsResponse() async throws {
+        for status in [404, 503] {
+            let gateway = try SelectingGateway("first")
+            let refusal = Self.refusal(status, error: .network("refused", status: status))
+            gateway.refuse = { _ in refusal }
+
+            let answer = try await gateway.router.open(chat(#"{"model":"m","messages":[]}"#))
+            XCTAssertEqual(answer.response.statusCode, status)
+            XCTAssertEqual(answer.response.value(forHTTPHeaderField: "Content-Type"), "application/json")
+            XCTAssertEqual(answer.response.value(forHTTPHeaderField: "Retry-After"), "7")
+            XCTAssertEqual(answer.response.url?.absoluteString, "https://gw.example/v1/chat/completions", "The response is the request's.")
+            var body = Data()
+            for try await chunk in answer.body {
+                body.append(chunk)
+            }
+            XCTAssertEqual(body, refusal.body)
+            XCTAssertNil(answer.recoveryToken)
+            XCTAssertEqual(gateway.asked, [Asked(caller: caller("Bearer one"), prefix: "", exclude: [])])
+            XCTAssertTrue(gateway.attempts.isEmpty, "Nothing is verified.")
+            XCTAssertTrue(gateway.sent.isEmpty, "Nothing is sealed.")
+
+            gateway.refuse = { _ in nil }
+            let served = try await gateway.request("Bearer one", prefix: "")
+            XCTAssertEqual(served, "first", "A refusal is not kept: the next request asks again.")
+        }
+    }
+
+    /// A verification that no request started has no response that the
+    /// gateway's refusal could be: it fails with the error that the refusal
+    /// amounts to.
+    func testAVerificationFailsWithWhatARefusalAmountsTo() async throws {
+        let errors: [(status: Int, error: TinfoilError)] = [
+            (404, .configuration(#"model "m" is not served by the gateway"#)),
+            (503, .network("refused", status: 503)),
+        ]
+        for (status, error) in errors {
+            let gateway = try SelectingGateway("first")
+            let refusal = Self.refusal(status, error: error)
+            gateway.refuse = { _ in refusal }
+            await assertError({ $0 == error }) { try await gateway.router.ensureVerified(model: Self.model) }
+            await assertError({ $0 == error }) { try await gateway.router.reverify(model: Self.model) }
+            XCTAssertEqual(gateway.asked.count, 2)
+            XCTAssertTrue(gateway.attempts.isEmpty, "Nothing is verified.")
+        }
+    }
+
+    /// An answer with a client or server error status is the gateway's
+    /// refusal, which keeps the answer. For a verification that no request
+    /// started it amounts to a configuration error when the gateway does not
+    /// serve the model, and to a network error with the status otherwise.
+    func testAnErrorAnswerToTheRequestForAReplicaIsARefusal() async throws {
+        let nonce = Data(repeating: 1, count: GatewaySelector.nonceBytes)
+        let fetcher = DocumentFetcher {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StubURLProtocol.self]
+            return configuration
+        }
+        for status in [400, 401, 404, 429, 500, 503] {
+            StubURLProtocol.serve { _ in .headed(status: status, headers: ["Retry-After": "7"], body: Data("refused".utf8)) }
+            do {
+                _ = try await GatewaySelector.select(
+                    at: URL(string: "https://gateway.example")!,
+                    for: GatewayCaller(model: "m", authorization: "Bearer key"),
+                    prefix: "",
+                    nonce: nonce,
+                    exclude: [],
+                    get: GatewaySelector.get(through: fetcher)
+                )
+                XCTFail("\(status) should be a refusal")
+            } catch let refusal as GatewayRefusal {
+                XCTAssertEqual(refusal.response.statusCode, status)
+                XCTAssertEqual(refusal.response.value(forHTTPHeaderField: "Retry-After"), "7")
+                XCTAssertEqual(refusal.body, Data("refused".utf8))
+                if status == 404 {
+                    XCTAssertEqual(refusal.error, .configuration(#"model "m" is not served by the gateway"#))
+                } else if case .networkError(let failure) = refusal.error {
+                    XCTAssertEqual(failure.status, status)
+                } else {
+                    XCTFail("\(status): \(refusal.error)")
+                }
+            }
+        }
+    }
+
     // MARK: - The request for a replica
 
-    /// A GET that answers with status, headers and body, and records what it
-    /// was asked.
+    /// A GET that answers with headers and a body, and records what it was
+    /// asked.
     final class Endpoint: @unchecked Sendable {
         private let lock = NSLock()
         private var _asked: [(url: URL, headers: [String: String])] = []
-        var status = 200
         var headers: [String: String] = [GatewayRequest.sealHeader: "0123456789abcdef0123456789abcdef", GatewaySelector.projectHeader: "tinfoil-inference/m"]
 
         var asked: [(url: URL, headers: [String: String])] { lock.withLock { _asked } }
@@ -705,10 +820,7 @@ final class GatewaySelectionTests: XCTestCase {
         var get: GatewaySelector.Get {
             { url, headers in
                 self.lock.withLock { self._asked.append((url, headers)) }
-                guard (200...299).contains(self.status) else {
-                    throw TinfoilError.network("HTTP GET \(url.absoluteString): \(self.status)", status: self.status)
-                }
-                return (Data("document".utf8), HTTPURLResponse(url: url, statusCode: self.status, httpVersion: "HTTP/1.1", headerFields: self.headers)!)
+                return (Data("document".utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: self.headers)!)
             }
         }
     }
@@ -789,17 +901,6 @@ final class GatewaySelectionTests: XCTestCase {
             endpoint.headers[GatewayRequest.sealHeader] = label
             await assertError(isNetwork) { try await select(endpoint, nonce) }
         }
-        let unavailable = Endpoint()
-        unavailable.status = 503
-        await assertError(isNetwork) { try await select(unavailable, nonce) }
-
-        let unknown = Endpoint()
-        unknown.status = 404
-        await assertError({
-            if case .configurationError = $0 { return $0.message == #"model "m" is not served by the gateway"# }
-            return false
-        }) { try await select(unknown, nonce) }
-
         let short = Endpoint()
         await assertError({ if case .configurationError = $0 { return true }; return false }) { try await select(short, nonce.prefix(8)) }
         XCTAssertTrue(short.asked.isEmpty)

@@ -14,6 +14,8 @@ struct DocumentFetcher: Sendable {
     static let sdkNameHeader = "Tinfoil-SDK"
     static let sdkVersionHeader = "Tinfoil-SDK-Version"
     static let maximumRedirects = 10
+    /// The statuses of a client or server error
+    static let errorStatuses = 400...599
 
     private let timeout: TimeInterval
     private let maximumBodyBytes: Int
@@ -42,11 +44,15 @@ struct DocumentFetcher: Sendable {
     /// whose headers a router attestation fetch reads. The request carries
     /// headers besides the SDK's own. A request that carries any, as a
     /// credential may be among them, follows no redirect: one is a network
-    /// error, and nothing is sent where it points.
+    /// error, and nothing is sent where it points. With
+    /// `returningErrorAnswers`, a response with a client or server error
+    /// status is returned as a successful one is, with its body, for a
+    /// caller that passes such an answer on.
     func fetchResponse(
         _ url: URL,
         headers: [String: String] = [:],
-        allowingLoopbackHTTP: Bool = false
+        allowingLoopbackHTTP: Bool = false,
+        returningErrorAnswers: Bool = false
     ) async throws -> (body: Data, response: HTTPURLResponse) {
         let loopbackHTTP = allowingLoopbackHTTP && url.scheme?.lowercased() == "http" && URLHelpers.hasLoopbackHost(url)
         guard url.scheme?.lowercased() == "https" || loopbackHTTP else {
@@ -77,11 +83,10 @@ struct DocumentFetcher: Sendable {
             guard let response = response as? HTTPURLResponse else {
                 throw TinfoilError.network("GET \(url.absoluteString) returned a response that is not HTTP")
             }
-            guard (200...299).contains(response.statusCode) else {
-                throw TinfoilError.network(
-                    "HTTP GET \(url.absoluteString): \(response.statusCode) \(HTTPURLResponse.localizedString(forStatusCode: response.statusCode))",
-                    status: response.statusCode
-                )
+            guard (200...299).contains(response.statusCode)
+                || (returningErrorAnswers && Self.errorStatuses.contains(response.statusCode))
+            else {
+                throw Self.statusError(url, status: response.statusCode)
             }
             if response.expectedContentLength > Int64(maximumBodyBytes) {
                 throw tooLarge(url)
@@ -110,6 +115,14 @@ struct DocumentFetcher: Sendable {
 
     private func tooLarge(_ url: URL) -> TinfoilError {
         .network("response from \(url.absoluteString) exceeds \(maximumBodyBytes) bytes")
+    }
+
+    /// The network error of a GET of url that was answered with status
+    static func statusError(_ url: URL, status: Int) -> TinfoilError {
+        .network(
+            "HTTP GET \(url.absoluteString): \(status) \(HTTPURLResponse.localizedString(forStatusCode: status))",
+            status: status
+        )
     }
 }
 

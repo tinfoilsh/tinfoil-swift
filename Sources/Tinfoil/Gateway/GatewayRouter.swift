@@ -346,7 +346,7 @@ actor GatewayRouter {
     func ensureVerified(model: String) async throws -> VerificationReport {
         try checkOpen()
         guard case .catalog(let catalog) = source else {
-            let transport = try await candidate(for: GatewayCaller(model: model, authorization: ""), prefix: "").transport
+            let transport = try await candidate(verifyingFor: GatewayCaller(model: model, authorization: "")).transport
             let verification = try await transport.usableVerification()
             try checkOpen()
             return verification
@@ -401,7 +401,7 @@ actor GatewayRouter {
         let caller = GatewayCaller(model: model, authorization: "")
         var failure: Error?
         for _ in 0..<Self.maximumSelections {
-            let (replica, transport) = try await candidate(for: caller, prefix: "")
+            let (replica, transport) = try await candidate(verifyingFor: caller)
             do {
                 let report = try await transport.reverify()
                 try checkOpen()
@@ -449,7 +449,9 @@ actor GatewayRouter {
     /// sends it sealed to that replica, following the gateway to another
     /// replica, verified first, when it answers that it routed the request
     /// elsewhere. A request for the model list is sent to the gateway as it
-    /// is instead. Returns once the response's headers arrive.
+    /// is instead. When the gateway refuses to select a replica for the
+    /// request, its answer is the response. Returns once the response's
+    /// headers arrive.
     func open(_ request: URLRequest) async throws -> RecoverableResponse {
         try checkOpen()
         // Each replica makes the same checks; making them here refuses a
@@ -468,7 +470,16 @@ actor GatewayRouter {
             authorization: prepared.value(forHTTPHeaderField: GatewaySelector.credentialHeader) ?? ""
         )
         let prefix = prepared.value(forHTTPHeaderField: GatewayRequest.cachePrefixHeader) ?? ""
-        var (replica, transport) = try await candidate(for: caller, prefix: prefix)
+        var replica: Replica
+        var transport: any GatewayReplica
+        do {
+            (replica, transport) = try await candidate(for: caller, prefix: prefix)
+        } catch let refusal as GatewayRefusal {
+            // The gateway's refusal to select a replica for the request is
+            // its answer to the request, as its refusal of a sealed request
+            // is.
+            return refusal.answer(to: prepared)
+        }
 
         var redirects = 0
         while true {
@@ -534,6 +545,17 @@ actor GatewayRouter {
                 }
             }
             return try await selectedReplica(for: caller, prefix: prefix, select: select)
+        }
+    }
+
+    /// `candidate(for:prefix:)` for a verification that no request started.
+    /// No request asked for the replica, so the gateway's refusal is no
+    /// answer to one: it is thrown as the error that it amounts to.
+    private func candidate(verifyingFor caller: GatewayCaller) async throws -> (replica: Replica, transport: any GatewayReplica) {
+        do {
+            return try await candidate(for: caller, prefix: "")
+        } catch let refusal as GatewayRefusal {
+            throw refusal.error
         }
     }
 
