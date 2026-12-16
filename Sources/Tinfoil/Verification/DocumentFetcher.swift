@@ -14,6 +14,8 @@ struct DocumentFetcher: Sendable {
     static let sdkNameHeader = "Tinfoil-SDK"
     static let sdkVersionHeader = "Tinfoil-SDK-Version"
     static let maximumRedirects = 10
+    /// The statuses of a client or server error
+    static let errorStatuses = 400...599
 
     private let timeout: TimeInterval
     private let maximumBodyBytes: Int
@@ -39,13 +41,27 @@ struct DocumentFetcher: Sendable {
     }
 
     /// Fetches url as `fetch` does, and also returns the successful response,
-    /// whose headers a router attestation fetch reads.
-    func fetchResponse(_ url: URL, allowingLoopbackHTTP: Bool = false) async throws -> (body: Data, response: HTTPURLResponse) {
+    /// whose headers a router attestation fetch reads. The request carries
+    /// headers besides the SDK's own. A request that carries any, as a
+    /// credential may be among them, follows no redirect: one is a network
+    /// error, and nothing is sent where it points. With
+    /// `returningErrorAnswers`, a response with a client or server error
+    /// status is returned as a successful one is, with its body, for a
+    /// caller that passes such an answer on.
+    func fetchResponse(
+        _ url: URL,
+        headers: [String: String] = [:],
+        allowingLoopbackHTTP: Bool = false,
+        returningErrorAnswers: Bool = false
+    ) async throws -> (body: Data, response: HTTPURLResponse) {
         let loopbackHTTP = allowingLoopbackHTTP && url.scheme?.lowercased() == "http" && URLHelpers.hasLoopbackHost(url)
         guard url.scheme?.lowercased() == "https" || loopbackHTTP else {
             throw TinfoilError.configuration("attestation must be fetched over HTTPS, not \(url.absoluteString)")
         }
         var request = URLRequest(url: url)
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
         request.setValue(TinfoilConstants.sdkName, forHTTPHeaderField: Self.sdkNameHeader)
         request.setValue(TinfoilConstants.sdkVersion, forHTTPHeaderField: Self.sdkVersionHeader)
 
@@ -54,7 +70,7 @@ struct DocumentFetcher: Sendable {
         configuration.timeoutIntervalForResource = timeout
         configuration.urlCache = nil
         configuration.httpShouldSetCookies = false
-        let redirects = RedirectPolicy(maximumRedirects: Self.maximumRedirects)
+        let redirects = RedirectPolicy(maximumRedirects: headers.isEmpty ? Self.maximumRedirects : nil)
         let session = URLSession(configuration: configuration, delegate: redirects, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
@@ -67,11 +83,10 @@ struct DocumentFetcher: Sendable {
             guard let response = response as? HTTPURLResponse else {
                 throw TinfoilError.network("GET \(url.absoluteString) returned a response that is not HTTP")
             }
-            guard (200...299).contains(response.statusCode) else {
-                throw TinfoilError.network(
-                    "HTTP GET \(url.absoluteString): \(response.statusCode) \(HTTPURLResponse.localizedString(forStatusCode: response.statusCode))",
-                    status: response.statusCode
-                )
+            guard (200...299).contains(response.statusCode)
+                || (returningErrorAnswers && Self.errorStatuses.contains(response.statusCode))
+            else {
+                throw Self.statusError(url, status: response.statusCode)
             }
             if response.expectedContentLength > Int64(maximumBodyBytes) {
                 throw tooLarge(url)
@@ -101,17 +116,27 @@ struct DocumentFetcher: Sendable {
     private func tooLarge(_ url: URL) -> TinfoilError {
         .network("response from \(url.absoluteString) exceeds \(maximumBodyBytes) bytes")
     }
+
+    /// The network error of a GET of url that was answered with status
+    static func statusError(_ url: URL, status: Int) -> TinfoilError {
+        .network(
+            "HTTP GET \(url.absoluteString): \(status) \(HTTPURLResponse.localizedString(forStatusCode: status))",
+            status: status
+        )
+    }
 }
 
 /// Follows HTTPS redirects up to a limit and refuses any other, recording why
-/// so the fetch can report it instead of the redirect response.
+/// so the fetch can report it instead of the redirect response. Without a
+/// limit it refuses every redirect.
 private final class RedirectPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private let maximumRedirects: Int
+    /// How many redirects are followed, or nil to follow none
+    private let maximumRedirects: Int?
     private let lock = NSLock()
     private var followed = 0
     private var _refusal: String?
 
-    init(maximumRedirects: Int) {
+    init(maximumRedirects: Int?) {
         self.maximumRedirects = maximumRedirects
     }
 
@@ -129,12 +154,16 @@ private final class RedirectPolicy: NSObject, URLSessionTaskDelegate, @unchecked
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         lock.lock()
-        if request.url?.scheme?.lowercased() != "https" {
-            _refusal = "refusing redirect to non-HTTPS URL \(request.url?.absoluteString ?? "(none)")"
-        } else if followed >= maximumRedirects {
-            _refusal = "stopped after \(maximumRedirects) redirects"
+        if let maximumRedirects {
+            if request.url?.scheme?.lowercased() != "https" {
+                _refusal = "refusing redirect to non-HTTPS URL \(request.url?.absoluteString ?? "(none)")"
+            } else if followed >= maximumRedirects {
+                _refusal = "stopped after \(maximumRedirects) redirects"
+            } else {
+                followed += 1
+            }
         } else {
-            followed += 1
+            _refusal = "refusing redirect to \(request.url?.absoluteString ?? "(none)"): this request is not redirected"
         }
         let refused = _refusal != nil
         lock.unlock()

@@ -102,7 +102,7 @@ final class OpenAIClientTests: XCTestCase {
 
     func testAGatewayClientJoinsTheAPIPathUnderItsURL() async throws {
         for url in ["https://gw.example/relay", "https://gw.example/relay/"] {
-            let gateway = try await GatewayHTTPClient(options: .init(
+            let gateway = try GatewayHTTPClient(options: .init(
                 modelPins: ["m": ModelPin(project: "tinfoil-inference/model")],
                 url: URL(string: url)!,
                 userCacheSecret: "pinned",

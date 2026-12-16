@@ -156,13 +156,17 @@ final class PinnedOpenAITests: XCTestCase {
         XCTAssertEqual(transport.sent.count, 1)
     }
 
-    func testTheCacheSecretIsAddedToTheBody() async throws {
+    /// The body carries the secret and the salt that are derived from the
+    /// client's secret, which itself is not sent.
+    func testTheDerivedCacheSecretIsAddedToTheBody() async throws {
         let transport = PinnedTransport { _ in [Self.chat] }
         _ = try await client(transport, userCacheSecret: "scope-secret").chats(query: query)
 
         let body = try XCTUnwrap(transport.sent.first?.request.httpBody)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-        XCTAssertEqual(json["user_cache_secret"] as? String, "scope-secret")
+        XCTAssertEqual(json["user_cache_secret"] as? String, "QKPzCglSyElSTbPp_8x9acziEqVPOvOuHTD4wtBXEFw")
+        XCTAssertEqual(json["cache_salt"] as? String, "3T2P4sWRYURYP7jvh_f-c1TtWrpr2jm8DN-seyL3OoM")
+        XCTAssertFalse(String(decoding: body, as: UTF8.self).contains("scope-secret"))
     }
 
     func testAnOpenAIClientOverAPinnedConnectionUsesItsMode() async throws {

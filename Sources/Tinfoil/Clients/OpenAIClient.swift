@@ -52,10 +52,10 @@ extension GatewayHTTPClient: AttestedHTTPClient {
 /// `AttestedHTTPClient`, protected as that client protects its own: over TLS
 /// pinned to the attested key, or with bodies sealed by EHBP.
 ///
-/// Over a `GatewayHTTPClient`, only requests that name a model can be
-/// routed, so requests without one, such as `models()`, listing assistants,
-/// or the files endpoints, fail with `TinfoilError.configurationError`; for
-/// the models that the gateway serves, use `GatewayHTTPClient.models()`.
+/// Over a `GatewayHTTPClient`, `models()` is answered by the gateway itself,
+/// and its request is not sealed. Any other request must name a model to be
+/// routed, so requests without one, such as listing assistants or the files
+/// endpoints, fail with `TinfoilError.configurationError`.
 public final class OpenAIClient: OpenAICompatibleClient, Sendable {
     public let openAI: OpenAI
     /// The attested client that requests go through. Cast it to its concrete

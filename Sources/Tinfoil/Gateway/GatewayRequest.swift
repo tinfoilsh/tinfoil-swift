@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 #if canImport(FoundationNetworking)
@@ -6,25 +5,22 @@ import FoundationNetworking
 #endif
 
 /// How the gateway client prepares a request before routing it: the model it
-/// names goes in a header, and a prompt-cache scope is derived on the client,
-/// since no router sits between a gateway client and the engine.
+/// names goes in a header, and on an endpoint whose prompts are cached the
+/// body gets its cache secret and salt and the request its cache hints.
 enum GatewayRequest {
     static let modelHeader = "X-Tinfoil-Model"
-    static let cachePrefixHeader = "X-Tinfoil-Cache-Prefix"
+    static let cacheHintsHeader = "X-Tinfoil-Cache-Hints"
     static let sealHeader = "X-Tinfoil-Seal"
-    static let cacheSaltField = "cache_salt"
     static let maximumMultipartBytes = 64 << 20
-
-    // The salt and the cache-prefix key are derived from the secret and the
-    // API key under these labels, as every SDK derives them.
-    private static let cacheSaltDomainTag = "tinfoil/client-cache-salt/v2"
-    private static let cacheRouteDomainTag = "tinfoil/client-cache-route/v2"
+    /// What the path of a request for the model list ends with
+    static let modelsSuffix = "/models"
 
     /// Returns request ready to route. A POST with a JSON object body gets the
     /// model header from its `model` member, unless the caller set one, and,
-    /// on an endpoint whose prompts are cached, a `cache_salt` member in place
-    /// of any `user_cache_secret`, with a cache-prefix header that keeps a
-    /// conversation on one replica, so the secret itself is not sent.
+    /// on an endpoint whose prompts are cached, the `user_cache_secret` and
+    /// `cache_salt` members that are derived from its root secret, which
+    /// itself is not sent, with the cache hints header, by which a gateway
+    /// keeps a conversation on one replica.
     /// A multipart upload without a model header must carry exactly one
     /// `model` field. Other requests are returned unchanged.
     static func prepare(_ request: URLRequest, secret: String) throws -> URLRequest {
@@ -63,8 +59,9 @@ enum GatewayRequest {
            let model = members.string("model"), !model.isEmpty {
             prepared.setValue(model, forHTTPHeaderField: modelHeader)
         }
-        if scoped {
-            let scopedBody = scopeCache(&prepared, members: members, clientSecret: secret)
+        if scoped, let (scopedBody, root) = UserCacheSecret.scope(members, clientSecret: secret) {
+            let hints = GatewayCacheHints.value(secret: root, path: request.url?.path ?? "", members: members, size: body.count)
+            prepared.setValue(hints, forHTTPHeaderField: cacheHintsHeader)
             prepared.httpBody = scopedBody
             if prepared.value(forHTTPHeaderField: "Content-Length") != nil {
                 prepared.setValue(String(scopedBody.count), forHTTPHeaderField: "Content-Length")
@@ -73,90 +70,29 @@ enum GatewayRequest {
         return prepared
     }
 
+    /// Whether request asks for the model list: a GET without a body whose
+    /// path ends with `/models`. It names no model to select a replica of
+    /// and has nothing to seal, and the gateway answers it itself.
+    static func listsModels(_ request: URLRequest) -> Bool {
+        guard (request.httpMethod ?? "GET").uppercased() == "GET",
+              request.httpBody?.isEmpty ?? true, request.httpBodyStream == nil,
+              let url = request.url
+        else {
+            return false
+        }
+        return url.path(percentEncoded: false).hasSuffix(modelsSuffix)
+    }
+
     /// Refuses a body that repeats a member the client reads. A server may
     /// read a different repeat from the one the client read, so the model it
     /// verified, or the cache scope it derived, could differ from the one used.
     private static func refuseRepeatedMembers(_ members: JSONObjectMembers) throws {
-        let repeated = ["model", UserCacheSecret.bodyField, cacheSaltField].filter { name in
-            members.all.filter { $0.key == name }.count > 1
-        }
+        let repeated = ["model", UserCacheSecret.bodyField, UserCacheSecret.saltField].filter(members.repeats)
         guard !repeated.isEmpty else {
             return
         }
         let names = repeated.map { "\"\($0)\"" }.joined(separator: ", ")
         throw TinfoilError.configuration("request body repeats the \(names) member\(repeated.count > 1 ? "s" : "")")
-    }
-
-    /// Replaces the body's `user_cache_secret` with the `cache_salt` derived
-    /// from it, or from the client's secret when the body has no non-empty
-    /// string one, and sets the cache-prefix header. Without a secret the body
-    /// is returned unchanged. Every other member keeps the caller's bytes.
-    private static func scopeCache(_ request: inout URLRequest, members: JSONObjectMembers, clientSecret: String) -> Data {
-        let bodySecret = members.string(UserCacheSecret.bodyField) ?? ""
-        let secret = bodySecret.isEmpty ? clientSecret : bodySecret
-        guard !secret.isEmpty else {
-            return members.body
-        }
-        let apiKey = Data(bearerCredential(request.value(forHTTPHeaderField: "Authorization") ?? "").utf8)
-        let salt = derive(secret: secret, apiKey: apiKey, tag: cacheSaltDomainTag)
-        request.setValue(nil, forHTTPHeaderField: cachePrefixHeader)
-        if let head = promptHead(members) {
-            let key = SymmetricKey(data: derive(secret: secret, apiKey: apiKey, tag: cacheRouteDomainTag))
-            let prefix = HMAC<SHA256>.authenticationCode(for: head, using: key)
-            request.setValue(prefix.map { String(format: "%02x", $0) }.joined(), forHTTPHeaderField: cachePrefixHeader)
-        }
-        let encodedSalt = salt.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-        return members.replacing(
-            removing: UserCacheSecret.bodyField,
-            setting: cacheSaltField,
-            to: Data("\"\(encodedSalt)\"".utf8)
-        )
-    }
-
-    private static func derive(secret: String, apiKey: Data, tag: String) -> Data {
-        let key = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: SymmetricKey(data: Data(secret.utf8)),
-            salt: apiKey,
-            info: Data(tag.utf8),
-            outputByteCount: SHA256.byteCount
-        )
-        return key.withUnsafeBytes { Data($0) }
-    }
-
-    /// The credential of a Bearer authorization, whose scheme is
-    /// case-insensitive, and "" for any other scheme
-    static func bearerCredential(_ authorization: String) -> String {
-        let trimmed = authorization.trimmingCharacters(in: .whitespaces)
-        guard let space = trimmed.firstIndex(of: " "),
-              trimmed[..<space].caseInsensitiveCompare("Bearer") == .orderedSame
-        else {
-            return ""
-        }
-        return trimmed[trimmed.index(after: space)...].trimmingCharacters(in: .whitespaces)
-    }
-
-    /// The part of the prompt that later turns of a conversation share: the
-    /// instructions, else the first element of the messages, input or prompt,
-    /// or the whole member when it isn't an array. The bytes are the caller's.
-    private static func promptHead(_ members: JSONObjectMembers) -> Data? {
-        if let instructions = members.string("instructions"), !instructions.isEmpty {
-            return members.raw("instructions")
-        }
-        for name in ["messages", "input", "prompt"] {
-            guard let raw = members.raw(name), raw != Data("null".utf8) else {
-                continue
-            }
-            guard raw.first == UInt8(ascii: "[") else {
-                return raw
-            }
-            if let first = JSONObjectMembers.firstElement(ofArray: raw) {
-                return first
-            }
-        }
-        return nil
     }
 
     /// The media type, lowercased, and its parameters, or nil for a header
@@ -291,49 +227,22 @@ struct JSONObjectMembers {
         raw(name).flatMap { try? JSONSerialization.jsonObject(with: $0, options: .fragmentsAllowed) as? String }
     }
 
-    /// The object without any member named removed, and with every member
-    /// named set given value, or one added at the end. Every other member
-    /// keeps its key and value as written.
-    func replacing(removing removed: String, setting name: String, to value: Data) -> Data {
-        var output = Data("{".utf8)
-        var wroteSet = false
-        var first = true
-        func append(_ key: Data, _ value: Data) {
-            if !first {
-                output.append(UInt8(ascii: ","))
-            }
-            first = false
-            output.append(key)
-            output.append(UInt8(ascii: ":"))
-            output.append(value)
-        }
-        for member in all where member.key != removed {
-            if member.key == name {
-                append(Data(bytes[member.rawKey]), value)
-                wroteSet = true
-            } else {
-                append(Data(bytes[member.rawKey]), Data(bytes[member.value]))
-            }
-        }
-        if !wroteSet {
-            append(Data("\"\(name)\"".utf8), value)
-        }
-        output.append(UInt8(ascii: "}"))
-        return output
+    /// Whether the object has more than one member named name
+    func repeats(_ name: String) -> Bool {
+        all.filter { $0.key == name }.count > 1
     }
 
-    /// The first element of a JSON array, as written, or nil for an empty or
-    /// malformed array
-    static func firstElement(ofArray raw: Data) -> Data? {
-        let bytes = [UInt8](raw)
-        var index = 1
-        UserCacheSecret.skipWhitespace(in: bytes, index: &index)
-        guard index < bytes.count, bytes[index] != UInt8(ascii: "]"),
-              let end = valueEnd(bytes, from: index)
-        else {
-            return nil
+    /// The object with each member that values names set to its value there,
+    /// and those that the object lacks added at the end, in the order of
+    /// values. Every other member keeps its key and value as written.
+    func setting(_ values: [(name: String, value: Data)]) -> Data {
+        var written = all.map { member in
+            Data(bytes[member.rawKey]) + Data(":".utf8) + (values.first { $0.name == member.key }?.value ?? Data(bytes[member.value]))
         }
-        return Data(bytes[index..<end])
+        for (name, value) in values where !all.contains(where: { $0.key == name }) {
+            written.append(Data("\"\(name)\":".utf8) + value)
+        }
+        return Data("{".utf8) + Data(written.joined(separator: Data(",".utf8))) + Data("}".utf8)
     }
 
     /// Where the value starting at start ends: a string or container by

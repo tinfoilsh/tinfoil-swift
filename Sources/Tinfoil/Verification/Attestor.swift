@@ -85,6 +85,20 @@ struct Attestor: Sendable {
         return try accepted(verified, host: host)
     }
 
+    /// A fresh random challenge for a document that the caller obtains
+    /// itself and passes to `attest(document:nonce:host:pin:)`
+    func newNonce() -> Data {
+        verifier.newNonce()
+    }
+
+    /// Verifies document, which the caller obtained for nonce as the document
+    /// of host, against pin, with the steps that `attest(host:relay:pin:)`
+    /// runs on a document that it fetched itself. It makes one attempt: a
+    /// retry would need a new document that answers a new nonce.
+    func attest(document: Data, nonce: Data, host: String, pin: Pin) throws -> VerificationReport {
+        try accepted(verify(document: document, nonce: nonce, host: host, pin: pin), host: host)
+    }
+
     /// Returns the host and report of the first candidate router that
     /// verifies against the router pin, or nil when none does. The caller
     /// then uses the fallback router, which it verifies itself.
@@ -169,7 +183,7 @@ struct Attestor: Sendable {
     /// runs: the verifier, the verification check, and, when
     /// requiresHPKEKey, the HPKE key that EHBP seals to.
     private func verifyCandidate(document: Data, nonce: Data, host: String, pin: Pin, requiresHPKEKey: Bool) throws -> VerificationReport {
-        let verified = try accepted(verify(document: document, nonce: nonce, host: host, pin: pin), host: host)
+        let verified = try attest(document: document, nonce: nonce, host: host, pin: pin)
         // A document without the key that the transport binds to can't
         // carry requests, so the candidate is rejected.
         if requiresHPKEKey {

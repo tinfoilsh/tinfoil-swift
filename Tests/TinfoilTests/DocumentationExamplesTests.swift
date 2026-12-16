@@ -48,7 +48,7 @@ final class DocumentationExamplesTests: XCTestCase {
             fetchRouterAttestation: .relay(origin)
         ))
 
-        let gateway = try await GatewayHTTPClient(options: .init(
+        let gateway = try GatewayHTTPClient(options: .init(
             modelPins: ["model": ModelPin(project: "tinfoil-inference/model@v2")]
         ))
         _ = gateway

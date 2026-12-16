@@ -51,8 +51,9 @@ public struct RouterOptions: Sendable {
     /// unset, a random secret that is generated once per process and that its
     /// clients share is used, so cache hits aren't shared across processes;
     /// pass one to keep it stable. A non-empty `user_cache_secret` string in a
-    /// request's JSON body overrides it. Use an opaque random value, not a raw
-    /// user ID or API key.
+    /// request's JSON body overrides it. The secret itself is not sent: the
+    /// body carries values derived from it alone. Use an opaque random value,
+    /// not a raw user ID or API key.
     public var userCacheSecret: String?
     /// Called with the verified facts each time a router's evidence
     /// verifies, before its keys are used; throw to reject it. During

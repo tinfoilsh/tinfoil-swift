@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 #if canImport(FoundationNetworking)
@@ -90,7 +89,8 @@ public struct ModelPin: Sendable {
 /// Experimental: the gateway route is new, and this API may change or be
 /// removed in a later release.
 public struct ReplicaVerification: Sendable, Equatable {
-    /// The replica's host
+    /// The replica's host in a catalog, or the label that the gateway names
+    /// the replica by, which is not a host to connect to
     public let host: String
     /// The model names requests to the replica gave, sorted. They are what
     /// the caller asked for, not attested identities.
@@ -122,6 +122,9 @@ protocol GatewayReplica: Sendable {
     func usableVerification() async throws -> VerificationReport
     /// Verifies the replica again, even if its verification is still valid
     func reverify() async throws -> VerificationReport
+    /// Verifies the replica from document, its attestation document for
+    /// nonce, which came with the gateway's answer that named the replica
+    func verify(document: Data, nonce: Data) async throws -> VerificationReport
     /// Sends a request sealed to the replica, returning once its headers
     /// arrive
     func open(_ request: URLRequest) async throws -> RecoverableResponse
@@ -138,6 +141,10 @@ extension EnclaveConnection: GatewayReplica {
         try await ensureUsable()
     }
 
+    func verify(document: Data, nonce: Data) async throws -> VerificationReport {
+        try await handle.verify(document: document, nonce: nonce)
+    }
+
     func open(_ request: URLRequest) async throws -> RecoverableResponse {
         try await recoverableBytes(for: request)
     }
@@ -145,7 +152,9 @@ extension EnclaveConnection: GatewayReplica {
 
 /// The pinned models and the project or repository and trust policy that each
 /// one's replicas are verified against, and the policy for the other models,
-/// which are served from the catalog's trusted projects
+/// which are served from the trusted projects that their entries name. A
+/// model's entry is the caller's catalog's, or the project and repository of
+/// the gateway's answer that names a replica.
 struct GatewayPolicy: Sendable {
     struct Pin: Sendable {
         /// A `tinfoil-inference/` project or a `tinfoilsh/` repository, with
@@ -239,44 +248,84 @@ struct GatewayPolicy: Sendable {
     }
 }
 
-/// Seals each request to a verified replica of the model it names. Cache
-/// prefixes keep a conversation on one replica across requests.
+/// Seals each request to a verified replica of the model it names. It
+/// remembers the replica of a request by the request's model and cache
+/// hints, which keeps a conversation on one replica across requests.
 actor GatewayRouter {
-    /// A replica as verified: its host, the pinned project or repository or
-    /// the catalog's project, and the model whose policy applies. One host can be
-    /// verified under several pins, and each is verified independently.
+    /// A replica as verified: its host, or the label that a gateway names it
+    /// by, the pinned project or repository or the entry's project, and the
+    /// model whose policy applies. One host can be verified under several
+    /// pins, and each is verified independently.
     struct Replica: Hashable, Sendable {
         var host: String
         let reference: String
         let pinnedModel: String
     }
 
+    /// Where a model's replicas come from
+    enum Source: Sendable {
+        /// The caller's catalog, read on every request: the router selects
+        /// each request's replica among the hosts of the model's entry.
+        case catalog(@Sendable () -> Catalog)
+        /// The gateway, which the router asks for a replica when it
+        /// remembers none for a request
+        case gateway(Select)
+    }
+
     typealias MakeReplica = @Sendable (Replica, Attestor) throws -> any GatewayReplica
+    /// Asks the gateway for a replica for caller's request, leaving out the
+    /// replicas labeled in exclude, and returns its answer for nonce.
+    typealias Select = @Sendable (_ caller: GatewayCaller, _ nonce: Data, _ exclude: [String]) async throws -> GatewaySelection
+    /// Sends a request to the gateway as it is, neither sealed nor routed.
+    typealias Forward = @Sendable (URLRequest) async throws -> RecoverableResponse
 
     static let maximumSealRedirects = 3
-    static let maximumRerouted = 1024
+    /// How many requests the router remembers the replica of, each by its
+    /// model and its cache hints
+    static let maximumRemembered = 1024
+    /// How many replicas the router keeps a transport and a verification
+    /// for, whichever requests they are remembered for
+    static let maximumReplicas = 256
+    /// How many replicas a request asks the gateway for while each one fails
+    /// verification
+    static let maximumSelections = 3
 
     nonisolated let baseURL: URL
     private let policy: GatewayPolicy
-    private let catalog: @Sendable () async throws -> Catalog
+    private let source: Source
+    private let forward: Forward
     private let secret: String
+    private let maximumRemembered: Int
+    private let maximumReplicas: Int
     private let makeReplica: MakeReplica
-    private var replicas: [Replica: (replica: any GatewayReplica, models: Set<String>)] = [:]
-    /// Cache prefix to the host the gateway last routed it to
-    private var rerouted: [String: String] = [:]
+    /// The replicas that the router keeps, each with the models requested
+    /// through it and the count of uses at its last one
+    private var replicas: [Replica: (replica: any GatewayReplica, models: Set<String>, used: UInt64)] = [:]
+    /// Counts the uses of replicas and of what the router remembers, which
+    /// tells the one used least recently
+    private var uses: UInt64 = 0
+    /// The replica that the router remembers for each request, with the
+    /// count of uses at its last one
+    private var memory: [GatewayCaller.Key: (replica: Replica, used: UInt64)] = [:]
     private var closed = false
 
     init(
         baseURL: URL,
         policy: GatewayPolicy,
-        catalog: @escaping @Sendable () async throws -> Catalog,
+        source: Source,
+        forward: @escaping Forward,
         secret: String,
+        maximumRemembered: Int = GatewayRouter.maximumRemembered,
+        maximumReplicas: Int = GatewayRouter.maximumReplicas,
         makeReplica: @escaping MakeReplica
     ) {
         self.baseURL = baseURL
         self.policy = policy
-        self.catalog = catalog
+        self.source = source
+        self.forward = forward
         self.secret = secret
+        self.maximumRemembered = maximumRemembered
+        self.maximumReplicas = maximumReplicas
         self.makeReplica = makeReplica
     }
 
@@ -293,37 +342,21 @@ actor GatewayRouter {
         }
     }
 
-    private func catalogNow() async throws -> Catalog {
-        try checkOpen()
-        let catalog = try await catalog()
-        try checkOpen()
-        return catalog
-    }
-
-    /// The catalog's models that the policy serves, sorted, without
-    /// verifying replicas
-    func models() async throws -> [String] {
-        let catalog = try await catalogNow()
-        return catalog.keys.filter { (try? policy.resolve($0, in: catalog)) != nil }.sorted()
-    }
-
     /// The report of a verification that is valid now of a replica serving
-    /// model. Replicas are tried in a fixed order for the model, so repeated
-    /// calls verify the same replica while it stays valid.
+    /// model. From a catalog, replicas are tried in the order of the model's
+    /// entry, so repeated calls verify the same replica while it stays valid.
+    /// When the gateway selects, the replica is the one that the router
+    /// remembers for the model alone.
     func ensureVerified(model: String) async throws -> VerificationReport {
-        let catalog = try await catalogNow()
-        let (hosts, base) = try policy.resolve(model, in: catalog)
-        var failure: Error?
-        for host in Self.rank(hosts, prefix: model, first: "") {
-            try Task.checkCancellation()
-            do {
-                return try await verified(base.on(host)).verification
-            } catch {
-                try checkOpen()
-                failure = error
-            }
+        try checkOpen()
+        guard case .catalog(let catalog) = source else {
+            let transport = try await candidate(verifyingFor: GatewayCaller(model: model, authorization: "", hints: "")).transport
+            let verification = try await transport.usableVerification()
+            try checkOpen()
+            return verification
         }
-        throw failure ?? TinfoilError.configuration("model \"\(model)\" has no replicas")
+        let (hosts, base) = try policy.resolve(model, in: catalog())
+        return try await firstVerified(base, on: hosts).verification
     }
 
     /// Verifies again the replica that `ensureVerified(model:)` would return.
@@ -333,10 +366,13 @@ actor GatewayRouter {
     /// failure. A replica whose verification the failure discarded, or that
     /// had none, is passed over, as `ensureVerified(model:)` passes it over.
     func reverify(model: String) async throws -> VerificationReport {
-        let catalog = try await catalogNow()
-        let (hosts, base) = try policy.resolve(model, in: catalog)
+        try checkOpen()
+        guard case .catalog(let catalog) = source else {
+            return try await reverifySelected(model: model)
+        }
+        let (hosts, base) = try policy.resolve(model, in: catalog())
         var failure: Error?
-        for host in Self.rank(hosts, prefix: model, first: "") {
+        for host in hosts {
             try Task.checkCancellation()
             let replica: any GatewayReplica
             do {
@@ -363,8 +399,32 @@ actor GatewayRouter {
         throw failure ?? TinfoilError.configuration("model \"\(model)\" has no replicas")
     }
 
-    /// An entry for each replica that has been tried, failed ones included,
-    /// without verifying anything
+    /// `reverify(model:)` when the gateway selects: a replica that loses its
+    /// verification is given up for the next that the gateway names.
+    private func reverifySelected(model: String) async throws -> VerificationReport {
+        let caller = GatewayCaller(model: model, authorization: "", hints: "")
+        var failure: Error?
+        for _ in 0..<Self.maximumSelections {
+            let transport = try await candidate(verifyingFor: caller).transport
+            do {
+                let report = try await transport.reverify()
+                try checkOpen()
+                return report
+            } catch {
+                try checkOpen()
+                try Task.checkCancellation()
+                if await transport.currentVerification != nil {
+                    throw error
+                }
+                failure = error
+                memory[caller.key] = nil
+            }
+        }
+        throw failure ?? TinfoilError.configuration("model \"\(model)\" has no replicas")
+    }
+
+    /// An entry for each replica that the router keeps and has tried to
+    /// verify, failed ones included, without verifying anything
     var replicaVerifications: [ReplicaVerification] {
         get async {
             var results: [ReplicaVerification] = []
@@ -392,37 +452,40 @@ actor GatewayRouter {
     /// Prepares request, picks a verified replica of the model it names, and
     /// sends it sealed to that replica, following the gateway to another
     /// replica, verified first, when it answers that it routed the request
-    /// elsewhere. Returns once the response's headers arrive.
+    /// elsewhere. A request for the model list is sent to the gateway as it
+    /// is instead. When the gateway refuses to select a replica for the
+    /// request, its answer is the response. Returns once the response's
+    /// headers arrive.
     func open(_ request: URLRequest) async throws -> RecoverableResponse {
         try checkOpen()
-        // Each replica makes the same check; making it here refuses a request
-        // before the catalog is read or a replica verified.
+        // Each replica makes the same checks; making them here refuses a
+        // request before the gateway is asked for a replica or one verified,
+        // and keeps a request that no replica receives on the gateway.
         try refuseUnsealedTraffic(request)
         var resolved = request
-        if let url = request.url, url.host == nil {
-            resolved.url = URL(string: url.relativeString, relativeTo: baseURL)?.absoluteURL
+        resolved.url = try EnclaveConnection.resolve(request.url, against: baseURL, for: "the gateway")
+        // Every request to the gateway tells it the SDK's name and version.
+        resolved.setValue(TinfoilConstants.sdkName, forHTTPHeaderField: DocumentFetcher.sdkNameHeader)
+        resolved.setValue(TinfoilConstants.sdkVersion, forHTTPHeaderField: DocumentFetcher.sdkVersionHeader)
+        if GatewayRequest.listsModels(resolved) {
+            return try await forward(resolved)
         }
         let prepared = try GatewayRequest.prepare(resolved, secret: secret)
         let model = prepared.value(forHTTPHeaderField: GatewayRequest.modelHeader) ?? ""
-        let catalog = try await catalogNow()
-        let (hosts, base) = try policy.resolve(model, in: catalog)
-        let prefix = prepared.value(forHTTPHeaderField: GatewayRequest.cachePrefixHeader) ?? ""
-
-        var chosen: (replica: Replica, transport: any GatewayReplica)?
-        var failure: Error?
-        for host in Self.rank(hosts, prefix: prefix, first: rerouted[prefix] ?? "") {
-            try Task.checkCancellation()
-            do {
-                let replica = base.on(host)
-                chosen = (replica, try await verified(replica).transport)
-                break
-            } catch {
-                try checkOpen()
-                failure = error
-            }
-        }
-        guard var (replica, transport) = chosen else {
-            throw failure ?? TinfoilError.configuration("model \"\(model)\" has no replicas")
+        let caller = GatewayCaller(
+            model: model,
+            authorization: prepared.value(forHTTPHeaderField: GatewaySelector.credentialHeader) ?? "",
+            hints: prepared.value(forHTTPHeaderField: GatewayRequest.cacheHintsHeader) ?? ""
+        )
+        var replica: Replica
+        var transport: any GatewayReplica
+        do {
+            (replica, transport) = try await candidate(for: caller)
+        } catch let refusal as GatewayRefusal {
+            // The gateway's refusal to select a replica for the request is
+            // its answer to the request, as its refusal of a sealed request
+            // is.
+            return refusal.answer(to: prepared)
         }
 
         var redirects = 0
@@ -441,14 +504,137 @@ actor GatewayRouter {
                 throw TinfoilError.network("gateway kept routing away from the enclave the request was sealed to (last: \(routed))")
             }
             redirects += 1
-            replica = base.on(routed)
+            guard GatewaySelector.isLabel(routed) else {
+                throw TinfoilError.configuration(
+                    "following gateway route to enclave \(quotedRouterHost(routed)): the gateway named the replica by an invalid label"
+                )
+            }
+            replica = replica.on(routed)
             do {
                 transport = try await verified(replica).transport
             } catch let error as TinfoilError {
                 throw error.prefixed("following gateway route to enclave \(routed)")
             }
-            remember(prefix, routed)
+            remember(replica, for: caller.key)
         }
+    }
+
+    /// A verified replica for caller's request, and its transport: the
+    /// replica that the router remembers for the request when it verifies,
+    /// and otherwise the replica that the gateway selects, which the router
+    /// then remembers. From a catalog it is the first of the model's hosts
+    /// that verifies, the remembered one first and the others in a random
+    /// order.
+    private func candidate(for caller: GatewayCaller) async throws -> (replica: Replica, transport: any GatewayReplica) {
+        // No replica serves a request that names no model, and a gateway
+        // that is asked for one answers as for a model that it does not
+        // serve.
+        guard !caller.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw TinfoilError.configuration("request names no model")
+        }
+        let remembered = memory[caller.key]?.replica
+        let found: (replica: Replica, transport: any GatewayReplica)
+        switch source {
+        case .catalog(let catalog):
+            let (hosts, base) = try policy.resolve(caller.model, in: catalog())
+            var order = hosts.shuffled()
+            if let index = order.firstIndex(where: { $0 == remembered?.host }) {
+                order.swapAt(order.startIndex, index)
+            }
+            let first = try await firstVerified(base, on: order)
+            found = (first.replica, first.transport)
+        case .gateway(let select):
+            if let remembered {
+                do {
+                    let transport = try await verified(remembered).transport
+                    remember(remembered, for: caller.key)
+                    return (remembered, transport)
+                } catch {
+                    try checkOpen()
+                    try Task.checkCancellation()
+                    memory[caller.key] = nil
+                }
+            }
+            found = try await selectedReplica(for: caller, select: select)
+        }
+        remember(found.replica, for: caller.key)
+        return found
+    }
+
+    /// `candidate(for:)` for a verification that no request started.
+    /// No request asked for the replica, so the gateway's refusal is no
+    /// answer to one: it is thrown as the error that it amounts to.
+    private func candidate(verifyingFor caller: GatewayCaller) async throws -> (replica: Replica, transport: any GatewayReplica) {
+        do {
+            return try await candidate(for: caller)
+        } catch let refusal as GatewayRefusal {
+            throw refusal.error
+        }
+    }
+
+    /// The first of hosts on which base, a model's replica without its host,
+    /// verifies, with its transport and verification. With none it throws
+    /// the last failure.
+    private func firstVerified(
+        _ base: Replica,
+        on hosts: [String]
+    ) async throws -> (replica: Replica, transport: any GatewayReplica, verification: VerificationReport) {
+        var failure: Error?
+        for host in hosts {
+            try Task.checkCancellation()
+            do {
+                let replica = base.on(host)
+                let (transport, verification) = try await verified(replica)
+                return (replica, transport, verification)
+            } catch {
+                try checkOpen()
+                failure = error
+            }
+        }
+        throw failure ?? TinfoilError.configuration("model \"\(base.pinnedModel)\" has no replicas")
+    }
+
+    /// Asks the gateway for a replica for caller's request and returns it
+    /// once its attestation document, which comes with the answer, verifies
+    /// under the policy resolved for the model from the answer's project and
+    /// repository. A replica that fails is left out of the next answer, up
+    /// to `maximumSelections` answers.
+    private func selectedReplica(
+        for caller: GatewayCaller,
+        select: Select
+    ) async throws -> (replica: Replica, transport: any GatewayReplica) {
+        var exclude: [String] = []
+        var failure: Error?
+        for _ in 0..<Self.maximumSelections {
+            try Task.checkCancellation()
+            let nonce = policy.attestor.newNonce()
+            let selection: GatewaySelection
+            do {
+                selection = try await select(caller, nonce, exclude)
+            } catch let refusal as GatewayRefusal {
+                // The gateway's refusal to select another replica does not
+                // replace the failure of the one that it selected before.
+                throw failure ?? refusal
+            }
+            try checkOpen()
+            let replica = try policy.resolve(caller.model, in: [caller.model: selection.entry]).replica.on(selection.label)
+            let transport = try replicaTransport(for: replica)
+            // A replica that other requests verified needs no more.
+            if await transport.currentVerification == nil {
+                do {
+                    _ = try await transport.verify(document: selection.document, nonce: nonce)
+                    try checkOpen()
+                } catch {
+                    try checkOpen()
+                    try Task.checkCancellation()
+                    failure = error
+                    exclude.append(selection.label)
+                    continue
+                }
+            }
+            return (replica, transport)
+        }
+        throw failure ?? TinfoilError.network("the gateway selected no replica for model \"\(caller.model)\"")
     }
 
     /// replica's transport once it verifies, so that a caller can fall over
@@ -460,42 +646,42 @@ actor GatewayRouter {
         return (transport, verification)
     }
 
-    /// replica's transport, made on first use
+    /// replica's transport, made on first use. The router keeps at most
+    /// `maximumReplicas` replicas, those that failed verification included:
+    /// for one more, it gives up the replica that it used least recently.
     private func replicaTransport(for replica: Replica) throws -> any GatewayReplica {
         try checkOpen()
+        uses += 1
         if let existing = replicas[replica] {
+            replicas[replica]?.used = uses
             return existing.replica
         }
         let transport = try makeReplica(replica, policy.attestor(for: replica))
-        replicas[replica] = (transport, [])
+        if replicas.count >= maximumReplicas, let oldest = replicas.min(by: { $0.value.used < $1.value.used })?.key {
+            giveUp(oldest)
+        }
+        replicas[replica] = (transport, [], uses)
         return transport
     }
 
-    private func remember(_ prefix: String, _ host: String) {
-        guard !prefix.isEmpty else {
-            return
-        }
-        if rerouted.count >= Self.maximumRerouted {
-            rerouted = [:]
-        }
-        rerouted[prefix] = host
+    /// Stops keeping replica: its transport and its verification are let go,
+    /// and it is remembered for no request any more, so a later request for
+    /// it verifies it again. Requests that its transport already carries
+    /// finish.
+    private func giveUp(_ replica: Replica) {
+        replicas[replica] = nil
+        memory = memory.filter { $0.value.replica != replica }
     }
 
-    /// hosts ordered by rendezvous score for a cache prefix, with first, if
-    /// it is one of them, ahead of the rest; in random order without a prefix
-    static func rank(_ hosts: [String], prefix: String, first: String) -> [String] {
-        guard !prefix.isEmpty else {
-            return hosts.shuffled()
+    /// Remembers replica for key, which counts as a use of key. The router
+    /// remembers at most `maximumRemembered` requests: for one more, it
+    /// forgets the one that it used least recently.
+    private func remember(_ replica: Replica, for key: GatewayCaller.Key) {
+        uses += 1
+        if memory[key] == nil, memory.count >= maximumRemembered, let oldest = memory.min(by: { $0.value.used < $1.value.used })?.key {
+            memory[oldest] = nil
         }
-        func score(_ host: String) -> UInt64 {
-            SHA256.hash(data: Data((prefix + "\u{0}" + host).utf8)).prefix(8).reduce(0) { $0 << 8 | UInt64($1) }
-        }
-        var ranked = hosts.sorted { score($0) > score($1) }
-        if let index = ranked.firstIndex(of: first), index > 0 {
-            ranked.remove(at: index)
-            ranked.insert(first, at: 0)
-        }
-        return ranked
+        memory[key] = (replica, uses)
     }
 }
 

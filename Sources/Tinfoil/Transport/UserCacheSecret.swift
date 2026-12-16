@@ -1,14 +1,15 @@
+import CryptoKit
 import Foundation
 import Security
 
 /// Provisions the per-user prompt-cache secret defined by the secure prompt
-/// caching contract. The router derives the request's prefix-cache namespace
+/// caching contract. The enclave derives the request's prefix-cache namespace
 /// from it: requests carrying the same secret (under the same API identity)
 /// share cached prompt prefixes, requests carrying different secrets cannot
 /// observe each other's cache timing.
 ///
 /// A client of Tinfoil's inference routes, `RouterHTTPClient` or
-/// `GatewayHTTPClient`, resolves it in this order:
+/// `GatewayHTTPClient`, resolves a request's root secret in this order:
 ///
 ///  1. a non-empty per-request `user_cache_secret` field in the body, e.g.
 ///     set via `ChatQuery.extraBody`,
@@ -26,12 +27,20 @@ import Security
 /// wants a stable secret across processes or devices passes `userCacheSecret`
 /// itself.
 ///
-/// Injection happens in the EHBP session, before the body is sealed, so the
-/// secret is only ever visible to the verified enclave.
+/// The root secret never leaves the client: the body carries a secret and a
+/// salt derived from it, which are set before the body is sealed, so that
+/// they are only ever visible to the verified enclave.
 internal enum UserCacheSecret {
-    /// Router-only request-body field. A non-empty string scopes the prompt
-    /// cache to that secret.
+    /// The request-body field of the secret. A non-empty string scopes the
+    /// prompt cache to that secret.
     static let bodyField = "user_cache_secret"
+    /// The request-body field of the cache salt, which an enclave that does
+    /// not read `bodyField` scopes the prompt cache by
+    static let saltField = "cache_salt"
+    // The labels under which the secret and the salt that a body carries are
+    // derived from the root secret, as every SDK derives them.
+    private static let secretLabel = "tinfoil/client-cache-secret/v1"
+    private static let saltLabel = "tinfoil/client-cache-salt/v2"
 
     /// OpenAI-compatible endpoints whose bodies carry the field. Matched by
     /// suffix with no `/v1` prefix required, so custom base URLs
@@ -124,7 +133,9 @@ internal enum UserCacheSecret {
         guard !clientSecret.isEmpty,
               let body = request.httpBody,
               isEligible(method: request.httpMethod, path: request.url?.path ?? "", body: body),
-              let injected = inject(into: body, secret: clientSecret)
+              let members = JSONObjectMembers(body),
+              !members.repeats(bodyField),
+              let injected = scope(members, clientSecret: clientSecret)?.body
         else {
             return request.httpBody
         }
@@ -143,110 +154,35 @@ internal enum UserCacheSecret {
         return eligiblePathSuffixes.contains { path.hasSuffix($0) }
     }
 
-    /// Adds the field to a JSON-object body by splicing it in ahead of the
-    /// closing brace, leaving every caller-written byte — including number
-    /// formatting, which a float round-trip would corrupt — exactly as the
-    /// caller serialized it. Returns nil — forward the original bytes — for
-    /// non-object bodies, trailing data, or a body that already carries a
-    /// non-empty or non-string field. An empty string is replaced with the
-    /// resolved client secret.
-    static func inject(into body: Data, secret: String) -> Data? {
-        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              !containsTrailingComma(in: body)
-        else {
+    /// The body that members make once its `user_cache_secret` and
+    /// `cache_salt` are the secret and the salt derived from root, the
+    /// body's root secret: its own non-empty string `user_cache_secret`, and
+    /// otherwise clientSecret. Every other member keeps the caller's bytes.
+    /// Returns nil without a root secret.
+    static func scope(_ members: JSONObjectMembers, clientSecret: String) -> (body: Data, root: String)? {
+        let own = members.string(bodyField) ?? ""
+        let root = own.isEmpty ? clientSecret : own
+        guard !root.isEmpty else {
             return nil
         }
-
-        if let existing = object[bodyField] {
-            guard let existing = existing as? String,
-                  existing.isEmpty,
-                  let valueRange = topLevelValueRange(in: body, for: bodyField),
-                  let replacement = try? JSONSerialization.data(
-                      withJSONObject: secret,
-                      options: [.fragmentsAllowed]
-                  )
-            else {
-                return nil
-            }
-            var injected = body
-            injected.replaceSubrange(valueRange, with: replacement)
-            return injected
+        let derived = [(bodyField, secretLabel), (saltField, saltLabel)].map { field, label in
+            let value = derive(root, label: label).withUnsafeBytes { Data($0) }.base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+            return (field, Data("\"\(value)\"".utf8))
         }
-
-        guard let field = try? JSONSerialization.data(withJSONObject: [bodyField: secret]) else {
-            return nil
-        }
-
-        // Splice the field in front of the closing brace, keeping the
-        // caller's trailing whitespace framing.
-        guard let closingBraceIndex = body.lastIndex(where: {
-            $0 != 0x20 && $0 != 0x09 && $0 != 0x0A && $0 != 0x0D
-        }), body[closingBraceIndex] == UInt8(ascii: "}") else {
-            return nil
-        }
-        var injected = Data(body[..<closingBraceIndex])
-        if !object.isEmpty {
-            injected.append(UInt8(ascii: ","))
-        }
-        injected.append(field.dropFirst().dropLast()) // strip the one-field object's own braces
-        injected.append(contentsOf: body[closingBraceIndex...])
-        return injected
+        return (members.setting(derived), root)
     }
 
-    private static func topLevelValueRange(in body: Data, for field: String) -> Range<Data.Index>? {
-        let bytes = [UInt8](body)
-        var index = 0
-        skipWhitespace(in: bytes, index: &index)
-        guard index < bytes.count, bytes[index] == UInt8(ascii: "{") else {
-            return nil
-        }
-        index += 1
-        var matchingRange: Range<Data.Index>?
-
-        while index < bytes.count {
-            skipWhitespace(in: bytes, index: &index)
-            if index < bytes.count, bytes[index] == UInt8(ascii: "}") {
-                return matchingRange
-            }
-            guard let keyEnd = stringEnd(in: bytes, from: index),
-                  let key = try? JSONSerialization.jsonObject(
-                      with: Data(bytes[index..<keyEnd]),
-                      options: [.fragmentsAllowed]
-                  ) as? String
-            else {
-                return nil
-            }
-            index = keyEnd
-            skipWhitespace(in: bytes, index: &index)
-            guard index < bytes.count, bytes[index] == UInt8(ascii: ":") else {
-                return nil
-            }
-            index += 1
-            skipWhitespace(in: bytes, index: &index)
-            let valueStart = index
-            guard let valueEnd = valueEnd(in: bytes, from: valueStart) else {
-                return nil
-            }
-            if key == field {
-                guard matchingRange == nil else {
-                    return nil
-                }
-                matchingRange = valueStart..<valueEnd
-            }
-            index = valueEnd
-            skipWhitespace(in: bytes, index: &index)
-            guard index < bytes.count else {
-                return nil
-            }
-            if bytes[index] == UInt8(ascii: ",") {
-                index += 1
-            } else if bytes[index] == UInt8(ascii: "}") {
-                return matchingRange
-            } else {
-                return nil
-            }
-        }
-        return nil
+    /// The key that label derives from root, a root secret, alone: no
+    /// credential and no model enters a derivation.
+    static func derive(_ root: String, label: String) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: Data(root.utf8)),
+            info: Data(label.utf8),
+            outputByteCount: SHA256.byteCount
+        )
     }
 
     static func skipWhitespace(in bytes: [UInt8], index: inout Int) {

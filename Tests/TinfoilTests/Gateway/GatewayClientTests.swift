@@ -3,8 +3,9 @@ import Foundation
 import OpenAI
 @testable import Tinfoil
 
-/// The public gateway clients: the configuration checks that come before any
-/// network I/O, and live runs against Tinfoil's gateway.
+/// The public gateway clients: the configuration checks, which need no
+/// network I/O, a stand-in gateway that selects replicas, and live runs
+/// against Tinfoil's gateway.
 final class GatewayClientTests: XCTestCase {
     /// A valid pin set for tests in which the pinned model is never requested
     private static let pins = ["pinned": ModelPin(project: "tinfoil-inference/pinned")]
@@ -24,7 +25,7 @@ final class GatewayClientTests: XCTestCase {
         line: UInt = #line
     ) async {
         do {
-            _ = try await GatewayHTTPClient(
+            _ = try GatewayHTTPClient(
                 options: .init(modelPins: modelPins, url: url, policy: policy, userCacheSecret: "test-secret", catalog: {
                     XCTFail("the catalog was read despite a refused configuration", file: file, line: line)
                     return [:]
@@ -79,7 +80,7 @@ final class GatewayClientTests: XCTestCase {
     /// revision and a digest.
     func testAProjectPinWithARevisionAndADigestIsAccepted() async throws {
         for reference in ["tinfoil-inference/model", "tinfoil-inference/model@v2", "tinfoil-inference/model@v2@sha256:" + String(repeating: "ab", count: 32)] {
-            let client = try await GatewayHTTPClient(options: .init(
+            let client = try GatewayHTTPClient(options: .init(
                 modelPins: ["m": ModelPin(project: reference)],
                 url: URL(string: "https://gw.example/")!,
                 userCacheSecret: "test-secret",
@@ -90,7 +91,7 @@ final class GatewayClientTests: XCTestCase {
     }
 
     func testAnUnpinnedModelIsRefusedWithoutContactingAReplica() async throws {
-        let client = try await GatewayHTTPClient(options: .init(
+        let client = try GatewayHTTPClient(options: .init(
             modelPins: Self.pins,
             url: URL(string: "https://gw.example/v1/")!,
             userCacheSecret: "test-secret",
@@ -124,25 +125,69 @@ final class GatewayClientTests: XCTestCase {
         } catch {
             XCTAssertTrue(isUnpinned(error), "\(error)")
         }
-        let models = try await client.models()
-        XCTAssertEqual(models, ["pinned", "project"])
         let attempts = await client.replicas
         XCTAssertTrue(attempts.isEmpty, "No replica is contacted for an unpinned model.")
         await client.close()
     }
 
+    /// Stands in for a gateway that selects replicas. It answers a request
+    /// for a replica with the first of its labels that the request doesn't
+    /// exclude, or with the last, in `X-Tinfoil-Seal`, with its repository
+    /// and project in `X-Tinfoil-Repo` and `X-Tinfoil-Project`, and with the
+    /// replica's document for the request's nonce. It relays the document of
+    /// the replica that a relayed fetch names. Each document carries
+    /// `verdict`. It records every request.
+    final class FakeGateway: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _asked: [(url: URL, headers: [String: String])] = []
+        let labels: [String]
+        let repo: String?
+        let project: String?
+        let verdict: String
+
+        init(labels: [String] = ["replica.example"], repo: String? = nil, project: String? = nil, serving verdict: String = "ok") {
+            self.labels = labels
+            self.repo = repo
+            self.project = project
+            self.verdict = verdict
+        }
+
+        var asked: [(url: URL, headers: [String: String])] { lock.withLock { _asked } }
+        var urls: [String] { asked.map(\.url.absoluteString) }
+        /// The requests for a replica
+        var selections: [(url: URL, headers: [String: String])] { asked.filter { $0.url.path.hasSuffix("/replica-attestation") } }
+
+        /// The `exclude` parameter of each request for a replica
+        var exclusions: [String?] { selections.map { FakeNetwork.query($0.url, "exclude") } }
+
+        private static func excluded(_ url: URL) -> [String] {
+            FakeNetwork.query(url, "exclude").map { $0.split(separator: ",").map(String.init) } ?? []
+        }
+
+        func get(_ url: URL, _ headers: [String: String]) async throws -> (body: Data, response: HTTPURLResponse) {
+            lock.withLock { _asked.append((url, headers)) }
+            var answer: [String: String] = [:]
+            if url.path.hasSuffix("/replica-attestation") {
+                let excluded = Self.excluded(url)
+                answer[GatewayRequest.sealHeader] = labels.first { !excluded.contains($0) } ?? labels.last
+                answer[GatewaySelector.repoHeader] = repo
+                answer[GatewaySelector.projectHeader] = project
+            }
+            return (
+                Data(FakeNetwork.document(verdict, for: url).utf8),
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: answer)!
+            )
+        }
+    }
+
     /// A model without a pin is verified against the project that the
-    /// catalog names for it, and against nothing else.
+    /// gateway names for it, and against nothing else.
     func testAnUnpinnedModelsReplicaIsVerifiedAgainstTheProjectAlone() async throws {
         let verifier = FakeVerifier()
-        let client = try await GatewayHTTPClient(
+        let gateway = FakeGateway(project: "tinfoil-inference/project", serving: "registry=tinfoil-inference/project")
+        let client = try GatewayHTTPClient(
             options: .init(url: URL(string: "https://gw.example/")!, userCacheSecret: "test-secret"),
-            get: { url in
-                if url.path.hasSuffix("/catalog") {
-                    return Data(#"{"m":{"project":"tinfoil-inference/project","hosts":["replica.example"]}}"#.utf8)
-                }
-                return Data(FakeNetwork.document("registry=tinfoil-inference/project", for: url).utf8)
-            },
+            get: { try await gateway.get($0, $1) },
             verifier: { _ in verifier }
         )
         try await client.ensureVerified(model: "m")
@@ -152,26 +197,20 @@ final class GatewayClientTests: XCTestCase {
         await client.close()
     }
 
-    /// A client with the model "pinned" pinned to pin, whose catalog entry
-    /// names `tinfoilsh/pinned` and `tinfoil-inference/pinned`, and whose
-    /// replica serves documents with the given verdict. It records the URLs
-    /// that it fetches in urls.
+    /// A client with the model "pinned" pinned to pin, behind gateway. By
+    /// default the gateway names `tinfoilsh/pinned` and
+    /// `tinfoil-inference/pinned` for the model, and its replica serves
+    /// documents with the given verdict.
     private func pinnedGateway(
         _ pin: ModelPin = GatewayClientTests.repoPin("tinfoilsh/pinned"),
-        catalog: String = #"{"pinned":{"repo":"tinfoilsh/pinned","project":"tinfoil-inference/pinned","hosts":["replica.example"]}}"#,
-        serving verdict: String,
-        verifier: FakeVerifier,
-        urls: Recorder<URL> = Recorder()
-    ) async throws -> GatewayHTTPClient {
-        try await GatewayHTTPClient(
+        gateway: FakeGateway? = nil,
+        serving verdict: String = "ok",
+        verifier: FakeVerifier
+    ) throws -> GatewayHTTPClient {
+        let gateway = gateway ?? FakeGateway(repo: "tinfoilsh/pinned", project: "tinfoil-inference/pinned", serving: verdict)
+        return try GatewayHTTPClient(
             options: .init(modelPins: ["pinned": pin], url: URL(string: "https://gw.example/")!, userCacheSecret: "test-secret"),
-            get: { url in
-                urls.record(url)
-                if url.path.hasSuffix("/catalog") {
-                    return Data(catalog.utf8)
-                }
-                return Data(FakeNetwork.document(verdict, for: url).utf8)
-            },
+            get: { try await gateway.get($0, $1) },
             verifier: { _ in verifier }
         )
     }
@@ -216,7 +255,7 @@ final class GatewayClientTests: XCTestCase {
     /// request is sealed to it.
     func testAPinnedModelsReplicaAttestingThroughARegistryProjectOfTheSameNameIsRefused() async throws {
         let verifier = FakeVerifier()
-        let client = try await pinnedGateway(serving: "registry=tinfoilsh/pinned", verifier: verifier)
+        let client = try pinnedGateway(serving: "registry=tinfoilsh/pinned", verifier: verifier)
         await assertRefusedAttestation(client)
         XCTAssertFalse(verifier.pins.isEmpty)
         XCTAssertTrue(verifier.pins.allSatisfy { $0 == Pin(repo: "tinfoilsh/pinned") }, "\(verifier.pins)")
@@ -227,7 +266,7 @@ final class GatewayClientTests: XCTestCase {
     /// still satisfies the pin.
     func testAPinnedModelsReplicaAttestingThroughThePinnedRepositoryIsVerified() async throws {
         let verifier = FakeVerifier()
-        let client = try await pinnedGateway(serving: "repository=tinfoilsh/pinned", verifier: verifier)
+        let client = try pinnedGateway(serving: "repository=tinfoilsh/pinned", verifier: verifier)
         try await client.ensureVerified(model: "pinned")
         XCTAssertEqual(verifier.pins, [Pin(repo: "tinfoilsh/pinned")])
         let replicas = await client.replicas
@@ -243,25 +282,23 @@ final class GatewayClientTests: XCTestCase {
         XCTAssertEqual(pin.repo, "tinfoilsh/pinned")
         XCTAssertEqual(pin.project, "")
         let verifier = FakeVerifier()
-        let client = try await pinnedGateway(pin, serving: "repository=tinfoilsh/pinned", verifier: verifier)
+        let client = try pinnedGateway(pin, serving: "repository=tinfoilsh/pinned", verifier: verifier)
         try await client.ensureVerified(model: "pinned")
         XCTAssertEqual(verifier.pins, [Pin(repo: "tinfoilsh/pinned")])
         await client.close()
 
-        let refused = try await pinnedGateway(pin, serving: "registry=tinfoilsh/pinned", verifier: FakeVerifier())
+        let refused = try pinnedGateway(pin, serving: "registry=tinfoilsh/pinned", verifier: FakeVerifier())
         await assertRefusedAttestation(refused)
         await refused.close()
     }
 
-    /// A model pinned to a project whose catalog entry names that project is
+    /// A model pinned to a project whose entry names that project is
     /// verified against the complete pinned reference, its revision and
     /// digest included, and reported with it.
     func testAProjectPinIsVerifiedAgainstItsCompleteReference() async throws {
         let reference = "tinfoil-inference/pinned@v2@sha256:" + String(repeating: "ab", count: 32)
         let verifier = FakeVerifier()
-        let client = try await pinnedGateway(ModelPin(project: reference), serving: "registry=\(reference)", verifier: verifier)
-        let models = try await client.models()
-        XCTAssertEqual(models, ["pinned"])
+        let client = try pinnedGateway(ModelPin(project: reference), serving: "registry=\(reference)", verifier: verifier)
         try await client.ensureVerified(model: "pinned")
         XCTAssertEqual(verifier.pins, [Pin(project: reference)])
         let replicas = await client.replicas
@@ -280,7 +317,7 @@ final class GatewayClientTests: XCTestCase {
         ]
         for (reference, verdict) in offered {
             let verifier = FakeVerifier()
-            let client = try await pinnedGateway(ModelPin(project: reference), serving: verdict, verifier: verifier)
+            let client = try pinnedGateway(ModelPin(project: reference), serving: verdict, verifier: verifier)
             await assertRefusedAttestation(client)
             XCTAssertFalse(verifier.pins.isEmpty)
             XCTAssertTrue(verifier.pins.allSatisfy { $0 == Pin(project: reference) }, "\(verifier.pins)")
@@ -292,7 +329,7 @@ final class GatewayClientTests: XCTestCase {
     /// name, since the two namespaces have unrelated owners.
     func testAProjectPinsReplicaAttestingThroughARepositoryIsRefused() async throws {
         let verifier = FakeVerifier()
-        let client = try await pinnedGateway(
+        let client = try pinnedGateway(
             ModelPin(project: "tinfoil-inference/pinned"),
             serving: "repository=tinfoil-inference/pinned",
             verifier: verifier
@@ -303,51 +340,30 @@ final class GatewayClientTests: XCTestCase {
         await client.close()
     }
 
-    /// A model pinned to a project whose catalog entry names only a
-    /// repository is refused without contacting a replica.
+    /// A model pinned to a project whose entry names only a repository is
+    /// refused: the answer's document is not verified and nothing is sealed.
     func testAProjectPinWhoseEntryNamesOnlyARepositoryIsRefused() async throws {
-        let urls = Recorder<URL>()
-        let client = try await pinnedGateway(
-            ModelPin(project: "tinfoil-inference/pinned"),
-            catalog: #"{"pinned":{"repo":"tinfoilsh/pinned","hosts":["replica.example"]}}"#,
-            serving: "registry=tinfoil-inference/pinned",
-            verifier: FakeVerifier(),
-            urls: urls
-        )
-        let models = try await client.models()
-        XCTAssertEqual(models, [])
+        let gateway = FakeGateway(repo: "tinfoilsh/pinned", serving: "registry=tinfoil-inference/pinned")
+        let verifier = FakeVerifier()
+        let client = try pinnedGateway(ModelPin(project: "tinfoil-inference/pinned"), gateway: gateway, verifier: verifier)
         do {
             _ = try await client.data(for: chat("pinned", through: client))
             XCTFail("expected a configuration error")
         } catch TinfoilError.configurationError(let failure) {
             XCTAssertEqual(failure.message, #"model "pinned" has no valid bare tinfoil-inference/ project with replicas in the gateway catalog"#)
         }
-        XCTAssertTrue(urls.values.allSatisfy { $0.path.hasSuffix("/catalog") }, "No replica is contacted: \(urls.values)")
+        XCTAssertEqual(gateway.asked.count, gateway.selections.count, "No replica's document is fetched: \(gateway.urls)")
+        XCTAssertTrue(verifier.pins.isEmpty, "The answer's document is not verified.")
         let replicas = await client.replicas
         XCTAssertTrue(replicas.isEmpty)
         await client.close()
     }
 
-    /// A gateway that records every URL that the client fetches: the
-    /// catalog, and each replica's attestation document through the relay.
-    private func recordingGateway(url: URL?, urls: Recorder<URL>) async throws -> GatewayHTTPClient {
-        try await GatewayHTTPClient(
-            options: .init(modelPins: ["m": ModelPin(project: "tinfoil-inference/model")], url: url, userCacheSecret: "test-secret"),
-            get: { url in
-                urls.record(url)
-                if url.path.hasSuffix("/catalog") {
-                    return Data(#"{"m":{"project":"tinfoil-inference/model","hosts":["replica.example"]}}"#.utf8)
-                }
-                return Data(FakeNetwork.document("ok", for: url).utf8)
-            },
-            verifier: { _ in FakeVerifier() }
-        )
-    }
-
-    /// The URL is the gateway's root: the catalog, the attestation relay and
-    /// the OpenAI client's API path join under its path, whether or not it
-    /// ends with a slash.
-    func testTheCatalogTheRelayAndTheAPIPathJoinUnderTheGatewayURL() async throws {
+    /// The URL is the gateway's root: the request for a replica, the
+    /// attestation relay and the OpenAI client's API path join under its
+    /// path, whether or not it ends with a slash. Creating the client
+    /// fetches nothing.
+    func testTheReplicaRequestTheRelayAndTheAPIPathJoinUnderTheGatewayURL() async throws {
         let cases: [(url: String?, root: String)] = [
             (nil, "https://inference-gateway.tinfoil.sh/"),
             ("https://gw.example", "https://gw.example/"),
@@ -356,19 +372,26 @@ final class GatewayClientTests: XCTestCase {
             ("https://gw.example:8443/relay/", "https://gw.example:8443/relay/"),
         ]
         for (url, root) in cases {
-            let urls = Recorder<URL>()
-            let client = try await recordingGateway(url: url.map { URL(string: $0)! }, urls: urls)
+            let gateway = FakeGateway(project: "tinfoil-inference/model")
+            let client = try GatewayHTTPClient(
+                options: .init(modelPins: ["m": ModelPin(project: "tinfoil-inference/model")], url: url.map { URL(string: $0)! }, userCacheSecret: "test-secret"),
+                get: { try await gateway.get($0, $1) },
+                verifier: { _ in FakeVerifier() }
+            )
+            XCTAssertTrue(gateway.asked.isEmpty, "A gateway client is created without network I/O.")
             let report = try await client.ensureVerified(model: "m")
             XCTAssertEqual(report.metadata.host, "replica.example")
+            let asked = try XCTUnwrap(gateway.urls.first, "\(url ?? "default")")
+            XCTAssertTrue(asked.hasPrefix(root + "replica-attestation?nonce="), asked)
+            XCTAssertEqual(gateway.urls.count, 1, "The replica is verified from the answer's document: \(gateway.urls)")
 
-            let fetched = urls.values.map(\.absoluteString)
-            XCTAssertEqual(fetched.first, root + "catalog", "\(url ?? "default")")
-            let relayed = try XCTUnwrap(fetched.dropFirst().first, "\(url ?? "default")")
+            try await client.reverify(model: "m")
+            let relayed = try XCTUnwrap(gateway.urls.last, "\(url ?? "default")")
             XCTAssertTrue(
                 relayed.hasPrefix(root + ".well-known/tinfoil-attestation?nonce=") && relayed.hasSuffix("&enclave=replica.example"),
                 relayed
             )
-            XCTAssertEqual(fetched.count, 2, "Nothing else is fetched: \(fetched)")
+            XCTAssertEqual(gateway.urls.count, 2, "Nothing else is fetched: \(gateway.urls)")
 
             let openAI = try OpenAIClient(httpClient: client, apiKey: "k")
             XCTAssertEqual(openAI.baseURL.absoluteString, root + "v1/")
@@ -386,10 +409,8 @@ final class GatewayClientTests: XCTestCase {
     }
 
     func testTheDefaultsNameTinfoilsGateway() async throws {
-        let client = try await GatewayHTTPClient(options: .init(userCacheSecret: "pinned", catalog: { [:] }))
+        let client = try GatewayHTTPClient(options: .init(userCacheSecret: "pinned", catalog: { [:] }))
         XCTAssertEqual(client.baseURL.absoluteString, "https://inference-gateway.tinfoil.sh/")
-        let models = try await client.models()
-        XCTAssertEqual(models, [])
         let openAI = try OpenAIClient(httpClient: client, apiKey: "test-key")
         XCTAssertEqual(openAI.openAI.configuration.host, "inference-gateway.tinfoil.sh")
         XCTAssertEqual(openAI.openAI.configuration.timeoutInterval, 60, "The default idle timeout")
@@ -398,11 +419,363 @@ final class GatewayClientTests: XCTestCase {
         XCTAssertEqual(openAI.openAI.configuration.basePath, "/v1")
     }
 
+    // MARK: - Selection
+
+    /// A replica whose document fails verification is left out of the next
+    /// request for one, which has a nonce of its own, and nothing is sealed
+    /// to it. Its failed attempt is reported.
+    func testAReplicaThatFailsVerificationIsExcludedFromTheNextRequest() async throws {
+        let gateway = FakeGateway(labels: ["a.example", "b.example", "c.example"], repo: "tinfoilsh/pinned", serving: "reject")
+        let attempts = Recorder<(String, Result<VerificationReport, TinfoilError>)>()
+        let client = try GatewayHTTPClient(
+            options: .init(
+                modelPins: ["pinned": Self.repoPin("tinfoilsh/pinned")],
+                url: URL(string: "https://gw.example/")!,
+                userCacheSecret: "test-secret",
+                onVerificationAttempt: { attempts.record(($0, $1)) }
+            ),
+            get: { try await gateway.get($0, $1) },
+            verifier: { _ in FakeVerifier() }
+        )
+        await assertRefusedAttestation(client)
+        XCTAssertEqual(
+            gateway.exclusions,
+            [nil, "a.example", "a.example,b.example", nil, "a.example", "a.example,b.example"],
+            "Each of the two attempts asks three times, leaving out the replicas that it rejected."
+        )
+        XCTAssertEqual(Set(gateway.selections.map { FakeNetwork.nonce($0.url) }).count, gateway.selections.count, "Every request has a fresh nonce.")
+        XCTAssertEqual(gateway.asked.count, gateway.selections.count, "A rejected replica's document is not fetched again.")
+        let hosts = ["a.example", "b.example", "c.example"]
+        XCTAssertEqual(attempts.values.map(\.0), hosts + hosts, "Each failed attempt is reported with its replica.")
+        XCTAssertTrue(attempts.values.allSatisfy { $0.1.error != nil })
+        let replicas = await client.replicas
+        XCTAssertEqual(replicas.map(\.host), hosts)
+        XCTAssertTrue(replicas.allSatisfy { $0.current == nil && $0.lastAttempt.error != nil })
+        await client.close()
+    }
+
+    /// The answer's document is verified as one that the client fetched for
+    /// its nonce: a document that answers another nonce is refused.
+    func testAnAnswersDocumentMustAnswerTheRequestsNonce() async throws {
+        let stale = URL(string: "https://gw.example/replica-attestation?nonce=\(String(repeating: "00", count: GatewaySelector.nonceBytes))")!
+        let client = try GatewayHTTPClient(
+            options: .init(modelPins: ["pinned": Self.repoPin("tinfoilsh/pinned")], url: URL(string: "https://gw.example/")!, userCacheSecret: "test-secret"),
+            get: { url, _ in
+                (
+                    Data(FakeNetwork.document("ok", for: stale).utf8),
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
+                        GatewayRequest.sealHeader: "replica.example", GatewaySelector.repoHeader: "tinfoilsh/pinned",
+                    ])!
+                )
+            },
+            verifier: { _ in FakeVerifier() }
+        )
+        do {
+            _ = try await client.ensureVerified(model: "pinned")
+            XCTFail("a document for another nonce should not verify the replica")
+        } catch TinfoilError.attestationError(let failure) {
+            XCTAssertEqual(failure.message, "document is not bound to the nonce")
+        }
+        await client.close()
+    }
+
+    /// With a catalog, the client selects among its hosts, and the gateway
+    /// is never asked to select.
+    func testACallerSuppliedCatalogAsksTheGatewayForNoReplica() async throws {
+        let gateway = FakeGateway()
+        let client = try GatewayHTTPClient(
+            options: .init(
+                modelPins: Self.pins,
+                url: URL(string: "https://gw.example/")!,
+                userCacheSecret: "test-secret",
+                catalog: { ["pinned": CatalogEntry(project: "tinfoil-inference/pinned", hosts: ["p.example"])] }
+            ),
+            get: { try await gateway.get($0, $1) },
+            verifier: { _ in FakeVerifier() }
+        )
+        XCTAssertTrue(gateway.asked.isEmpty, "A gateway client is created without network I/O.")
+        let report = try await client.ensureVerified(model: "pinned")
+        XCTAssertEqual(report.metadata.host, "p.example")
+        XCTAssertTrue(gateway.selections.isEmpty, "The gateway is not asked to select.")
+        XCTAssertEqual(gateway.urls.count, 1)
+        XCTAssertTrue(gateway.urls[0].hasSuffix("&enclave=p.example"), gateway.urls[0])
+        await client.close()
+    }
+
+    // MARK: - Model list
+
+    private static let mount = URL(string: "https://gw.example/mount/")!
+    private static let modelList = Data(#"{"object":"list","data":[{"id":"m","object":"model","created":1,"owned_by":"tinfoil"}]}"#.utf8)
+
+    /// A client whose model list requests are served by `StubURLProtocol`,
+    /// and that fails the test if it asks the gateway for a replica or a
+    /// document.
+    private func listingGateway(file: StaticString = #filePath, line: UInt = #line) throws -> GatewayHTTPClient {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        return try GatewayHTTPClient(
+            options: .init(url: Self.mount, userCacheSecret: "test-secret"),
+            get: { url, _ in
+                XCTFail("fetched \(url) for a model list", file: file, line: line)
+                throw TinfoilError.network("no replica in this test")
+            },
+            configuration: configuration,
+            verifier: { _ in FakeVerifier() }
+        )
+    }
+
+    /// A request for the model list is sent to the gateway as it is, under
+    /// any API path, and the gateway's answer is returned unchanged.
+    func testTheModelListIsTheGatewaysAnswer() async throws {
+        StubURLProtocol.serve { _ in .headed(status: 200, headers: ["Content-Type": "application/json"], body: Self.modelList) }
+        let client = try listingGateway()
+        for path in ["v1/models", "openai/v1/models?limit=2"] {
+            var request = URLRequest(url: URL(string: path, relativeTo: client.baseURL)!)
+            request.setValue("Bearer key", forHTTPHeaderField: "Authorization")
+            let (data, response) = try await client.data(for: request)
+            XCTAssertEqual(response.statusCode, 200)
+            XCTAssertEqual(data, Self.modelList)
+        }
+        let sent = StubURLProtocol.requests
+        XCTAssertEqual(sent.map(\.url?.absoluteString), ["https://gw.example/mount/v1/models", "https://gw.example/mount/openai/v1/models?limit=2"])
+        for request in sent {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer key")
+            XCTAssertEqual(request.value(forHTTPHeaderField: DocumentFetcher.sdkNameHeader), TinfoilConstants.sdkName)
+            XCTAssertEqual(request.value(forHTTPHeaderField: DocumentFetcher.sdkVersionHeader), TinfoilConstants.sdkVersion)
+            let names = Set((request.allHTTPHeaderFields ?? [:]).keys.map { $0.lowercased() })
+            XCTAssertTrue(names.allSatisfy { !$0.hasPrefix("x-tinfoil-") && !$0.hasPrefix("ehbp-") }, "Nothing is routed or sealed: \(names)")
+        }
+        let replicas = await client.replicas
+        XCTAssertTrue(replicas.isEmpty, "No replica is selected or verified.")
+        await client.close()
+    }
+
+    /// An `OpenAIClient` lists the gateway's models through the same request.
+    func testAnOpenAIClientListsTheGatewaysModels() async throws {
+        StubURLProtocol.serve { _ in .headed(status: 200, headers: ["Content-Type": "application/json"], body: Self.modelList) }
+        let client = try listingGateway()
+        let models = try await OpenAIClient(httpClient: client, apiKey: "key").models()
+        XCTAssertEqual(models.data.map(\.id), ["m"])
+        let sent = try XCTUnwrap(StubURLProtocol.requests.first)
+        XCTAssertEqual(StubURLProtocol.requests.count, 1)
+        XCTAssertEqual(sent.url?.host, "gw.example")
+        XCTAssertEqual(sent.url?.path, "/mount/v1/models", "The API path joins under the gateway's URL.")
+        XCTAssertEqual(sent.value(forHTTPHeaderField: "Authorization"), "Bearer key")
+        await client.close()
+    }
+
+    /// A request for the model list is not sealed, so the client's origin
+    /// binding alone keeps it, and the credential that it carries, on the
+    /// gateway: a redirect to plain HTTP or to another origin is refused
+    /// before it is followed.
+    func testAModelListRequestIsNotFollowedOffTheGateway() async throws {
+        let list = URL(string: "v1/models", relativeTo: Self.mount)!.absoluteURL
+        for location in ["http://gw.example/mount/v1/models", "https://elsewhere.example/v1/models", "https://gw.example:8443/mount/v1/models"] {
+            StubURLProtocol.serve { request in
+                request.url == list ? .redirect(to: URL(string: location)!) : .response(status: 200, body: Self.modelList)
+            }
+            let client = try listingGateway()
+            var request = URLRequest(url: list)
+            request.setValue("Bearer key", forHTTPHeaderField: "Authorization")
+            do {
+                _ = try await client.data(for: request)
+                XCTFail("the redirect to \(location) should be refused")
+            } catch TinfoilError.configurationError(let failure) {
+                XCTAssertTrue(failure.message.hasPrefix("refusing redirect to \(location)"), failure.message)
+            }
+            XCTAssertEqual(StubURLProtocol.requests.map(\.url), [list], "The redirect to \(location) is not followed.")
+            await client.close()
+        }
+
+        let moved = URL(string: "v2/models", relativeTo: Self.mount)!.absoluteURL
+        StubURLProtocol.serve { request in
+            request.url == list ? .redirect(to: moved) : .response(status: 200, body: Self.modelList)
+        }
+        let client = try listingGateway()
+        let (data, _) = try await client.data(for: URLRequest(url: list))
+        XCTAssertEqual(data, Self.modelList, "A redirect within the gateway's origin is followed.")
+        XCTAssertEqual(StubURLProtocol.requests.map(\.url), [list, moved])
+        await client.close()
+    }
+
+    // MARK: - The gateway's refusal
+
+    /// What a stand-in gateway refuses a request for a replica with
+    private static let refusals: [(status: Int, headers: [String: String], body: Data)] = [
+        (
+            404,
+            ["Content-Type": "application/json"],
+            Data(#"{"error":{"message":"the model is not served","type":"invalid_request_error","code":"model_not_found"}}"#.utf8)
+        ),
+        (
+            503,
+            ["Content-Type": "application/json", "Retry-After": "7"],
+            Data(#"{"error":{"message":"no healthy replica","type":"server_error","code":"unavailable"}}"#.utf8)
+        ),
+    ]
+
+    /// A client that asks for a replica as it does over the network, with
+    /// `StubURLProtocol` in the gateway's place.
+    private func stubbedGateway(modelPins: [String: ModelPin] = [:]) throws -> GatewayHTTPClient {
+        let fetcher = DocumentFetcher {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [StubURLProtocol.self]
+            return configuration
+        }
+        return try GatewayHTTPClient(
+            options: .init(modelPins: modelPins, url: Self.mount, userCacheSecret: "test-secret"),
+            get: GatewaySelector.get(through: fetcher),
+            verifier: { _ in FakeVerifier() }
+        )
+    }
+
+    /// The gateway's refusal to select a replica for a request comes back as
+    /// that request's response, with its status, headers and body. It is no
+    /// error of the SDK, and the request itself is never sent.
+    func testTheGatewaysRefusalToSelectIsTheRequestsResponse() async throws {
+        for refusal in Self.refusals {
+            StubURLProtocol.serve { _ in .headed(status: refusal.status, headers: refusal.headers, body: refusal.body) }
+            let client = try stubbedGateway()
+            var request = chat("m", through: client)
+            request.setValue("Bearer key", forHTTPHeaderField: "Authorization")
+
+            let (data, response) = try await client.data(for: request)
+            XCTAssertEqual(response.statusCode, refusal.status)
+            XCTAssertEqual(data, refusal.body)
+            for (name, value) in refusal.headers {
+                XCTAssertEqual(response.value(forHTTPHeaderField: name), value, name)
+            }
+            XCTAssertEqual(response.url?.absoluteString, "https://gw.example/mount/chat/completions", "The response is the request's.")
+
+            let asked = StubURLProtocol.requests
+            XCTAssertEqual(asked.map(\.url?.path), ["/mount/replica-attestation"], "Only the request for a replica reaches the gateway.")
+            let carried = [
+                "Authorization": "Bearer key",
+                GatewayRequest.modelHeader: "m",
+                GatewayRequest.cacheHintsHeader: "v=1; p=2887dac03c29918ecc3f73d87cbdcb32; n=27",
+                DocumentFetcher.sdkNameHeader: TinfoilConstants.sdkName,
+                DocumentFetcher.sdkVersionHeader: TinfoilConstants.sdkVersion,
+            ]
+            for (name, value) in carried {
+                XCTAssertEqual(asked.first?.value(forHTTPHeaderField: name), value, name)
+            }
+            let replicas = await client.replicas
+            XCTAssertTrue(replicas.isEmpty, "No replica is verified.")
+            await client.close()
+        }
+    }
+
+    /// Through an `OpenAIClient` the refusal is the API error that the
+    /// gateway answered with, not an error of the SDK.
+    func testAnOpenAIClientReportsTheGatewaysRefusalAsAnAPIError() async throws {
+        let refusal = Self.refusals[0]
+        StubURLProtocol.serve { _ in .headed(status: refusal.status, headers: refusal.headers, body: refusal.body) }
+        let client = try stubbedGateway()
+        do {
+            _ = try await OpenAIClient(httpClient: client, apiKey: "key").chats(
+                query: ChatQuery(messages: [.user(.init(content: .string("hello")))], model: "m")
+            )
+            XCTFail("the gateway's \(refusal.status) should be reported")
+        } catch {
+            let reported = try XCTUnwrap(error as? APIErrorResponse, "\(error)")
+            XCTAssertEqual(reported.error.code, "model_not_found")
+            XCTAssertEqual(reported.error.message, "the model is not served")
+        }
+        XCTAssertEqual(StubURLProtocol.requests.map(\.url?.path), ["/mount/replica-attestation"])
+        await client.close()
+    }
+
+    /// A verification that no request started has no response: it reports
+    /// the gateway's `404` as a configuration error and any other error
+    /// status as a network error.
+    func testAVerificationReportsTheGatewaysRefusalAsAnError() async throws {
+        for refusal in Self.refusals {
+            StubURLProtocol.serve { _ in .headed(status: refusal.status, headers: refusal.headers, body: refusal.body) }
+            let client = try stubbedGateway()
+            for ensuring in [true, false] {
+                do {
+                    _ = try await ensuring ? client.ensureVerified(model: "m") : client.reverify(model: "m")
+                    XCTFail("a verification should fail on \(refusal.status)")
+                } catch TinfoilError.configurationError(let failure) where refusal.status == 404 {
+                    XCTAssertEqual(failure.message, #"model "m" is not served by the gateway"#)
+                } catch TinfoilError.networkError(let failure) where refusal.status != 404 {
+                    XCTAssertEqual(failure.status, refusal.status)
+                }
+            }
+            XCTAssertEqual(StubURLProtocol.requests.count, 2)
+            await client.close()
+        }
+    }
+
+    /// A replica that failed verification is the failure of the request, or
+    /// of the verification, even when the gateway then refuses to select
+    /// another.
+    func testAReplicasFailureOutlastsALaterRefusal() async throws {
+        let refusal = Self.refusals[1]
+        StubURLProtocol.serve { request in
+            guard let url = request.url, FakeNetwork.query(url, "exclude") == nil else {
+                return .headed(status: refusal.status, headers: refusal.headers, body: refusal.body)
+            }
+            return .headed(
+                status: 200,
+                headers: [GatewayRequest.sealHeader: "a.example", GatewaySelector.repoHeader: "tinfoilsh/pinned"],
+                body: Data(FakeNetwork.document("reject", for: url).utf8)
+            )
+        }
+        let client = try stubbedGateway(modelPins: ["pinned": Self.repoPin("tinfoilsh/pinned")])
+        await assertRefusedAttestation(client)
+        XCTAssertEqual(
+            StubURLProtocol.requests.map { $0.url.flatMap { FakeNetwork.query($0, "exclude") } },
+            [nil, "a.example", nil, "a.example"],
+            "The gateway refuses each request that leaves the replica out."
+        )
+        await client.close()
+    }
+
+    /// A redirect in answer to the request for a replica, or any other `3xx`
+    /// answer, is no answer to pass on: the request fails with a network
+    /// error.
+    func testARedirectOfTheRequestForAReplicaFailsTheRequest() async throws {
+        let replies: [StubURLProtocol.Reply] = [
+            .redirect(to: URL(string: "https://gw.example/mount/elsewhere")!),
+            .headed(status: 300, headers: Self.refusals[0].headers, body: Self.refusals[0].body),
+        ]
+        for reply in replies {
+            StubURLProtocol.serve { _ in reply }
+            let client = try stubbedGateway()
+            do {
+                _ = try await client.data(for: chat("m", through: client))
+                XCTFail("a 3xx answer should fail the request")
+            } catch TinfoilError.networkError {
+            }
+            XCTAssertEqual(StubURLProtocol.requests.count, 1, "Nothing is sent to a redirect's target.")
+            await client.close()
+        }
+    }
+
+    /// A request that names no model is refused before anything reaches the
+    /// gateway.
+    func testARequestThatNamesNoModelIsRefusedBeforeTheGateway() async throws {
+        StubURLProtocol.serve { _ in .response(status: 200, body: Data()) }
+        let client = try stubbedGateway()
+        var request = chat("m", through: client)
+        request.httpBody = Data(#"{"messages":[]}"#.utf8)
+        do {
+            _ = try await client.data(for: request)
+            XCTFail("a request that names no model should be refused")
+        } catch TinfoilError.configurationError(let failure) {
+            XCTAssertEqual(failure.message, "request names no model")
+        }
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty, "The gateway receives nothing.")
+        await client.close()
+    }
+
     // MARK: - Live
 
     /// One snapshot of the live gateway's catalog. A test pins the models
     /// that it lists without a usable project and gives the client the same
-    /// snapshot, so that the two can't drift apart.
+    /// snapshot, so that the two can't drift apart, and so that the test
+    /// needs nothing of the gateway but its catalog and its relay.
     private func liveCatalog() async throws -> Catalog {
         let host = try XCTUnwrap(GatewayHTTPClient.defaultURL.host)
         return try await GatewayHTTPClient.fetchCatalog(host: host)
@@ -420,14 +793,13 @@ final class GatewayClientTests: XCTestCase {
         try requireLiveIntegration()
         let results = Recorder<(String, Result<VerificationReport, TinfoilError>)>()
         let catalog = try await liveCatalog()
-        let client = try await GatewayHTTPClient(options: .init(
+        let client = try GatewayHTTPClient(options: .init(
             modelPins: repositoryPins(of: catalog),
             userCacheSecret: "test-secret",
             onVerificationAttempt: { results.record(($0, $1)) },
             catalog: { catalog }
         ))
-        let models = try await client.models()
-        guard let model = models.first else {
+        guard let model = catalog.keys.sorted().first else {
             throw XCTSkip("the gateway's catalog lists no model that the client serves")
         }
 
@@ -459,15 +831,14 @@ final class GatewayClientTests: XCTestCase {
             throw XCTSkip("set TINFOIL_API_KEY to send inference through the gateway")
         }
         let catalog = try await liveCatalog()
-        let gateway = try await GatewayHTTPClient(options: .init(
+        let gateway = try GatewayHTTPClient(options: .init(
             modelPins: repositoryPins(of: catalog),
             userCacheSecret: "test-secret",
             catalog: { catalog }
         ))
         let client = try OpenAIClient(httpClient: gateway, apiKey: apiKey)
-        let models = try await gateway.models()
         let chatModels = try await liveChatModels()
-        guard let model = models.first(where: { chatModels.contains($0) }) else {
+        guard let model = catalog.keys.sorted().first(where: { chatModels.contains($0) }) else {
             throw XCTSkip("the gateway's catalog lists no chat model that the client serves")
         }
         let result = try await client.chats(query: ChatQuery(

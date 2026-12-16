@@ -3,7 +3,9 @@ import Foundation
 /// A gateway catalog entry: the repository or config registry project a
 /// model's replicas run and the replicas' hosts. The gateway is not trusted:
 /// each replica is verified against the repository or the project before a
-/// request is sealed to it.
+/// request is sealed to it. A caller supplies entries with the `catalog`
+/// option; without it the gateway names a model's project, repository and
+/// replica when the client asks it for a replica.
 ///
 /// Experimental: the gateway route is new, and this API may change or be
 /// removed in a later release.
@@ -60,9 +62,6 @@ enum GatewayCatalog {
     static let path = "/catalog"
     static let fetchTimeout: TimeInterval = 10
     static let maximumBytes = 2 << 20
-    // The gateway lists only replicas passing its health checks and reloads
-    // its config every 10 seconds, so a client refreshes as often.
-    static let refreshInterval: Duration = .seconds(10)
 
     /// Checks repository syntax with the framework's reference parser; a
     /// framework that can't build a default verifier trusts no entry.
@@ -99,13 +98,21 @@ enum GatewayCatalog {
         host: String,
         fetch: @Sendable (URL) async throws -> Data = defaultFetch
     ) async throws -> Catalog {
-        // host is an authority: a host with an optional port, nothing else.
-        guard !host.isEmpty, !host.contains(where: { "/?#@".contains($0) }),
-              let url = URL(string: "https://\(host)\(path)"), url.host != nil, url.path == path
-        else {
+        guard isAuthority(host), let url = URL(string: "https://\(host)\(path)") else {
             throw TinfoilError.configuration("the gateway host must be a host with an optional port, not \(host)")
         }
         return try await self.fetch(url: url, fetch: fetch)
+    }
+
+    /// Whether host is an authority: a host with an optional port, nothing
+    /// else.
+    static func isAuthority(_ host: String) -> Bool {
+        guard !host.isEmpty, !host.contains(where: { "/?#@".contains($0) }),
+              let url = URL(string: "https://\(host)\(path)")
+        else {
+            return false
+        }
+        return url.host != nil && url.path == path
     }
 
     /// Reads the catalog at url, keeping only the entries that can be routed
@@ -122,57 +129,5 @@ enum GatewayCatalog {
             throw TinfoilError.network("decoding gateway catalog: \(error)")
         }
         return catalog.filter { $0.value.isTrusted }
-    }
-}
-
-/// Fetches the catalog on first use and refreshes it on use once the refresh
-/// interval has passed. Callers share one fetch. Until a fetch succeeds,
-/// callers wait for it, and a failure is retried on the next use. After that
-/// callers never wait: the last catalog is returned while a refresh runs, and
-/// a failed refresh keeps it for another interval.
-actor CatalogCache {
-    private let fetch: @Sendable () async throws -> Catalog
-    private let now: @Sendable () -> ContinuousClock.Instant
-    private var catalog: Catalog?
-    private var refreshAt: ContinuousClock.Instant
-    private var loading: Task<Catalog, Error>?
-
-    init(
-        fetch: @escaping @Sendable () async throws -> Catalog,
-        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
-    ) {
-        self.fetch = fetch
-        self.now = now
-        self.refreshAt = now()
-    }
-
-    func get() async throws -> Catalog {
-        if let catalog {
-            if now() >= refreshAt, loading == nil {
-                // Moving the deadline now keeps later callers from starting
-                // another refresh; load sets it again when it finishes.
-                refreshAt = now() + GatewayCatalog.refreshInterval
-                loading = Task { try await self.load() }
-            }
-            return catalog
-        }
-        let task = loading ?? Task { try await self.load() }
-        loading = task
-        return try await waitForSharedTask(task)
-    }
-
-    private func load() async throws -> Catalog {
-        defer { loading = nil }
-        do {
-            let fetched = try await fetch()
-            catalog = fetched
-            refreshAt = now() + GatewayCatalog.refreshInterval
-            return fetched
-        } catch {
-            if catalog != nil {
-                refreshAt = now() + GatewayCatalog.refreshInterval
-            }
-            throw error
-        }
     }
 }

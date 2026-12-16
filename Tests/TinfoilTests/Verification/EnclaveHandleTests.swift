@@ -204,6 +204,83 @@ final class EnclaveHandleTests: XCTestCase {
         XCTAssertEqual(reported, first)
     }
 
+    /// A handle that is given its documents, and the fetches that it makes
+    /// by itself.
+    private func givenHandle(
+        requiresHPKEKey: Bool = false,
+        results: Recorder<Result<VerificationReport, TinfoilError>> = Recorder()
+    ) -> (EnclaveHandle, FakeNetwork) {
+        let network = approving()
+        let handle = EnclaveHandle(
+            enclave: "enclave.example",
+            pin: Pin(repo: "org/repo"),
+            attestationRelay: nil,
+            attestor: Attestor(verifier: FakeVerifier(), fetch: { try network.fetch($0) }, retryDelay: 0),
+            onVerificationAttempt: { _, result in results.record(result) },
+            requiresHPKEKey: requiresHPKEKey
+        )
+        return (handle, network)
+    }
+
+    private static let givenNonce = Data(repeating: 0x2a, count: 32)
+
+    /// A document with verdict that answers `givenNonce`
+    private func given(_ verdict: String) -> Data {
+        Data("\(verdict):\(Self.givenNonce.hexString)".utf8)
+    }
+
+    /// A document that the caller obtained verifies the enclave as one that
+    /// the handle fetched does, without a fetch.
+    func testVerifiesADocumentThatItIsGiven() async throws {
+        let results = Recorder<Result<VerificationReport, TinfoilError>>()
+        let (handle, network) = givenHandle(results: results)
+
+        let verified = try await handle.verify(document: given("ok"), nonce: Self.givenNonce)
+
+        XCTAssertEqual(verified.verifiedFacts?.configRepo, "org/repo")
+        XCTAssertEqual(verified.metadata.host, "enclave.example")
+        let current = try await handle.ensureVerified()
+        XCTAssertEqual(current, verified, "The verification admits requests without another.")
+        XCTAssertTrue(network.urls.isEmpty, "Nothing is fetched.")
+        XCTAssertEqual(results.values.map(\.report), [verified], "The attempt is reported once.")
+    }
+
+    /// A document that fails verification is one failed attempt: no other
+    /// document is fetched in its place, and a verification that it was to
+    /// replace is discarded.
+    func testAGivenDocumentThatFailsIsNotRetried() async throws {
+        let results = Recorder<Result<VerificationReport, TinfoilError>>()
+        let (handle, network) = givenHandle(results: results)
+        _ = try await handle.reverify()
+        let fetched = network.urls.count
+
+        for document in [given("reject"), Data("ok:\(Data(repeating: 1, count: 32).hexString)".utf8)] {
+            do {
+                _ = try await handle.verify(document: document, nonce: Self.givenNonce)
+                XCTFail("the document should not verify the enclave")
+            } catch TinfoilError.attestationError {
+            }
+        }
+
+        XCTAssertEqual(network.urls.count, fetched, "A given document is not replaced by a fetched one.")
+        let usable = await handle.usable
+        XCTAssertNil(usable, "The verification that the document was to replace is discarded.")
+        XCTAssertEqual(results.values.count, 3, "Each document is one attempt: \(results.values)")
+        let last = await handle.lastVerificationAttempt
+        XCTAssertEqual(last?.error?.message, "document is not bound to the nonce")
+    }
+
+    func testAGivenDocumentWithoutTheTransportsKeyFails() async throws {
+        let (handle, _) = givenHandle(requiresHPKEKey: true)
+        do {
+            _ = try await handle.verify(document: given("tls-only"), nonce: Self.givenNonce)
+            XCTFail("a document without an HPKE key can't carry EHBP requests")
+        } catch TinfoilError.attestationError {
+        }
+        let usable = await handle.usable
+        XCTAssertNil(usable)
+    }
+
     /// A handle whose attestation fetch waits on gate, reporting each one it
     /// starts. A fetch checks for cancellation once it resumes, so a
     /// cancelled verification fails rather than finishing unnoticed.

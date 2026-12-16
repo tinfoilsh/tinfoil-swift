@@ -334,8 +334,8 @@ final class EHBPURLSessionFactory: URLSessionFactory, @unchecked Sendable {
     ///   - baseURL: Base URL where requests are sent (e.g., proxy server or enclave directly)
     ///   - enclaveURL: URL of the verified enclave (added as header when different from baseURL)
     ///   - publicKey: Server's HPKE public key: 32-byte X25519 or 1216-byte MLKEM768-X25519
-    ///   - userCacheSecret: Prompt-cache scoping secret injected into eligible
-    ///     request bodies before encryption. Empty values use the default.
+    ///   - userCacheSecret: Prompt-cache secret that eligible request bodies
+    ///     are scoped by before encryption. Empty values use the default.
     ///   - session: Underlying network session, including any proxy or
     ///     authentication-delegate configuration. By default, one that follows
     ///     redirects only within `baseURL`'s origin.
@@ -435,8 +435,8 @@ final class EHBPURLSession: URLSessionProtocol, @unchecked Sendable {
     ///   - baseURL: Base URL where requests are sent (e.g., proxy server or enclave directly)
     ///   - enclaveURL: URL of the verified enclave (added as header when different from baseURL)
     ///   - publicKey: Server's HPKE public key: 32-byte X25519 or 1216-byte MLKEM768-X25519
-    ///   - userCacheSecret: Prompt-cache scoping secret injected into eligible
-    ///     request bodies before encryption. Empty values use the default.
+    ///   - userCacheSecret: Prompt-cache secret that eligible request bodies
+    ///     are scoped by before encryption. Empty values use the default.
     ///   - session: Underlying URLSession to use. By default, one that follows
     ///     redirects only within `baseURL`'s origin.
     convenience init(baseURL: String, enclaveURL: String? = nil, publicKey: Data, userCacheSecret: String = "", session: URLSession? = nil) throws {
