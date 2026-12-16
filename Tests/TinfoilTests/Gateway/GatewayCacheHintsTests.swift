@@ -187,6 +187,14 @@ final class GatewayCacheHintsTests: XCTestCase {
 
     // MARK: - Fields
 
+    /// A name and a string count as the text that they encode, however the
+    /// body escapes it.
+    func testEscapedNamesAndStringsAreDecoded() throws {
+        let escaped = #"{"model":"test-model","messages":[{"r\u006fle":"user","content":"h\u0065llo"}]}"#
+        let plain = #"{"model":"test-model","messages":[{"role":"user","content":"hello"}]}"#
+        XCTAssertEqual(try tokens(escaped).filter { $0.key != "n" }, try tokens(plain).filter { $0.key != "n" })
+    }
+
     /// A token changes with its own field and with nothing else.
     func testATokenFollowsItsOwnField() throws {
         let tool = #"[{"type":"function","function":{"name":"lookup"}}]"#

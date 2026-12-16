@@ -271,8 +271,8 @@ final class UserCacheSecretTests: XCTestCase {
             #"{"model":"m","user_cache_secret":"\#(derived.secret)","cache_salt":"\#(derived.salt)"}"#
         )
         XCTAssertEqual(
-            try provisioned(#"{"user_cache_secret":"end-user-7","model":"m"}"#, clientSecret: "client-level"),
-            #"{"user_cache_secret":"\#(derived.secret)","model":"m","cache_salt":"\#(derived.salt)"}"#
+            try provisioned(#"{"user_cache_secre\u0074":"end-user-7","model":"m"}"#, clientSecret: "client-level"),
+            #"{"user_cache_secre\u0074":"\#(derived.secret)","model":"m","cache_salt":"\#(derived.salt)"}"#
         )
     }
 
@@ -288,6 +288,10 @@ final class UserCacheSecretTests: XCTestCase {
             (
                 #"{"user_cache_secret":7,"cache_salt":"a caller's"}"#,
                 #"{"user_cache_secret":"\#(derived.secret)","cache_salt":"\#(derived.salt)"}"#
+            ),
+            (
+                #"{"user_cache_secre\u0074":""}"#,
+                #"{"user_cache_secre\u0074":"\#(derived.secret)","cache_salt":"\#(derived.salt)"}"#
             ),
         ]
         for (raw, expected) in cases {
@@ -305,7 +309,7 @@ final class UserCacheSecretTests: XCTestCase {
     func testDuplicateDecodedExistingFieldsForwardedUntouched() {
         let keys = [
             #""user_cache_secret""#,
-            #""user_cache_secret""#,
+            #""user_cache_secre\u0074""#,
         ]
         let values = [
             #""""#,
