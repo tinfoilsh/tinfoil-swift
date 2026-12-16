@@ -350,15 +350,19 @@ reference is malformed, fails the client's creation with
 A gateway client no longer fetches the gateway's catalog. Creating one does
 no network I/O, so the initializer is no longer `async`, and an unreachable
 gateway fails a model's first request instead. The gateway selects a
-caller's first replica of a model, a caller being the model together with
-the request's `Authorization` header: the client asks it for a replica when
-it knows none, at `{url}/replica-attestation`, verifies the attestation
+request's replica: the client asks it for a replica when it remembers none
+for the request, at `{url}/replica-attestation`, verifies the attestation
 document that comes with the answer under its own policy before it seals
-anything, and then seals to the replicas that the gateway names for that
-caller. A replica is named by a label, which `ReplicaVerification.host`
-holds and which is not a host to connect to. The client keeps at most 256
-replicas, those that failed verification included, and gives up the one
-that it used least recently, which a later request verifies again.
+anything, and follows the gateway when it names another replica. The client
+remembers one replica for each model and value of the
+`X-Tinfoil-Cache-Hints` header without its size member, or for the model
+alone when a request has no such header, whatever the credential, and for at
+most 1024 of them. A replica is named by a label, which
+`ReplicaVerification.host` holds and which is not a host to connect to. The
+client keeps at most 256 replicas, those that failed verification included,
+and gives up the one that it used least recently, which a later request
+verifies again. Every request to the gateway carries the SDK's name and
+version in `Tinfoil-SDK` and `Tinfoil-SDK-Version`.
 
 When the gateway refuses to select a replica for a request, for example with
 `404` for a model that it does not serve, its answer is that request's
@@ -384,6 +388,15 @@ and shared by its clients, so cache hits are no longer shared across processes
 or with other Tinfoil SDKs on the machine. Pass `userCacheSecret` to keep a
 stable secret, and set `user_cache_secret` in a request's `extraBody` to scope
 the cache to each end user.
+
+After 0.9.0, the secret itself is not sent. On the chat completions,
+completions and Responses endpoints, the router and gateway clients set
+`user_cache_secret` and `cache_salt` in a JSON request body to values derived
+from the secret alone, in place of a caller's values, a non-empty string
+`user_cache_secret` of the body being the secret that they are derived from.
+No credential enters a derivation, so give one secret only to callers that
+may share a cache. A gateway client sends `X-Tinfoil-Cache-Hints` in place of
+`X-Tinfoil-Cache-Prefix`.
 
 When the system random number generator fails, the initializer that needed
 the secret throws `SecureRandomError`, which carries the `OSStatus` that
