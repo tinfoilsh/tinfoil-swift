@@ -1,16 +1,22 @@
+import CryptoKit
 import Foundation
 
-/// What a request's cache prefix is the HMAC of. A prefix covers what
-/// Tinfoil's inference router keys a request on, under the router's bounds,
-/// so that a gateway keeps together the requests that a router keeps
-/// together: the `prompt_cache_key`, and the tools, the system message and
-/// the first user message within one window between the three. As with the
-/// router, only a prompt of at least `minimumPromptBytes`, or a request with
-/// a `prompt_cache_key`, has one.
-enum GatewayCachePrefix {
-    static let windowBytes = 1024
-    static let minimumPromptBytes = 4096
-    static let promptCacheKeyField = "prompt_cache_key"
+/// The cache hints of a gateway request, which tell a gateway which requests
+/// share a prompt prefix without telling it what they say: a token for the
+/// cache partition and one for each field that the prefix is made of, each a
+/// keyed hash under a key derived from the root secret, and the size of the
+/// body.
+enum GatewayCacheHints {
+    private static let keyLabel = "tinfoil/client-cache-hints/v1"
+    private static let version = "v=1"
+    /// What leads the size of the body, the value's last member
+    static let sizeMember = "; n="
+    private static let tokenBytes = 16
+    /// How much of the tools, of the system field and of the first user
+    /// message a token covers, each for itself. One more token covers the
+    /// whole first user message.
+    static let fieldBytes = 1024
+    private static let promptCacheKeyField = "prompt_cache_key"
     private static let toolsField = "tools"
     private static let messagesField = "messages"
     private static let promptField = "prompt"
@@ -19,9 +25,9 @@ enum GatewayCachePrefix {
     /// The members of a message that name its role and hold its content
     private static let roleName = Array("role".utf8)
     private static let contentName = Array("content".utf8)
-    static let chatCompletionsSuffix = "/chat/completions"
-    static let completionsSuffix = "/completions"
-    static let responsesSuffix = "/responses"
+    private static let chatCompletionsSuffix = "/chat/completions"
+    private static let completionsSuffix = "/completions"
+    private static let responsesSuffix = "/responses"
     private static let systemRoles = ["system", "developer"]
     private static let userRoles = ["user"]
     /// The size of the length that leads every frame
@@ -29,7 +35,7 @@ enum GatewayCachePrefix {
 
     /// A JSON value as a request body writes it. Strings and names are
     /// decoded to their UTF-8 bytes; a number keeps its token, so that a
-    /// prefix does not depend on how a language prints a number.
+    /// token does not depend on how a language prints a number.
     indirect enum Value: Equatable {
         case string([UInt8])
         case number([UInt8])
@@ -40,58 +46,60 @@ enum GatewayCachePrefix {
         case object([[UInt8]: Value])
     }
 
-    /// The bytes that the cache prefix of a request to path is the HMAC of,
-    /// and nil for a request that carries no prefix.
-    static func input(path: String, members: JSONObjectMembers) -> Data? {
+    /// The hints of a request to path whose body has members and, as the
+    /// caller gave it, size bytes, under secret, the root secret. A token is
+    /// left out when the body has nothing for it.
+    static func value(secret: String, path: String, members: JSONObjectMembers, size: Int) -> String {
         // A member that is absent or null is missing.
-        func value(_ name: String) -> Value? {
+        func member(_ name: String) -> Value? {
             guard let parsed = members.raw(name).flatMap(Value.init(json:)), parsed != .null else {
                 return nil
             }
             return parsed
         }
-        var key: [UInt8] = []
-        if case .string(let text)? = value(promptCacheKeyField) {
-            key = text
+        var promptCacheKey: [UInt8] = []
+        if case .string(let text)? = member(promptCacheKeyField) {
+            promptCacheKey = text
         }
-        let tools = value(toolsField)
         var system: Value?
         var user: Value?
-        var promptBytes = size(tools)
         if path.hasSuffix(chatCompletionsSuffix) {
-            let messages = value(messagesField)
-            if case .array(let list)? = messages {
+            if case .array(let list)? = member(messagesField) {
                 system = firstContent(list, roles: systemRoles)
                 user = firstContent(list, roles: userRoles)
             }
-            promptBytes += contentSize(messages)
         } else if path.hasSuffix(completionsSuffix) {
-            user = value(promptField)
-            promptBytes += size(user)
+            user = member(promptField)
         } else if path.hasSuffix(responsesSuffix) {
-            system = value(instructionsField)
-            let items = value(inputField)
+            system = member(instructionsField)
+            let items = member(inputField)
             switch items {
             case .string:
                 user = items
             case .array(let list):
                 user = firstContent(list, roles: userRoles)
+                system = system ?? firstContent(list, roles: systemRoles)
             default:
                 break
             }
-            promptBytes += size(system) + contentSize(items)
         }
-        if key.isEmpty, promptBytes < minimumPromptBytes || (tools == nil && system == nil && user == nil) {
-            return nil
+        let key = UserCacheSecret.derive(secret, label: keyLabel)
+        func token(_ name: String, _ input: [UInt8]) -> String {
+            let code = HMAC<SHA256>.authenticationCode(for: Array(name.utf8) + [0] + input, using: key)
+            return "; \(name)=" + code.prefix(tokenBytes).map { String(format: "%02x", $0) }.joined()
         }
-        var framedFields = framed(key)
-        var budget = windowBytes
-        for field in [tools, system, user] {
-            let flat = flatten(field, budget: budget)
-            budget -= flat.count
-            framedFields += framed(flat)
+        let fields = [
+            ("k", promptCacheKey),
+            ("t", flatten(member(toolsField), budget: fieldBytes)),
+            ("s", flatten(system, budget: fieldBytes)),
+            ("u", flatten(user, budget: fieldBytes)),
+            ("c", flatten(user, budget: .max)),
+        ]
+        var hints = version + token("p", [])
+        for (name, input) in fields where !input.isEmpty {
+            hints += token(name, input)
         }
-        return Data(framedFields)
+        return hints + sizeMember + String(size)
     }
 
     /// The content of the first message whose role is one of roles, or nil
@@ -109,39 +117,11 @@ enum GatewayCachePrefix {
         return nil
     }
 
-    /// The sum of `size` over the content of each message of a list, and
-    /// the size of any other value
-    private static func contentSize(_ value: Value?) -> Int {
-        guard case .array(let list)? = value else {
-            return size(value)
-        }
-        return list.reduce(0) { total, message in
-            guard case .object(let members) = message else {
-                return total
-            }
-            return total + size(members[contentName])
-        }
-    }
-
-    /// The bytes of the strings reachable from value
-    private static func size(_ value: Value?) -> Int {
-        switch value {
-        case .string(let text):
-            return text.count
-        case .array(let elements):
-            return elements.reduce(0) { $0 + size($1) }
-        case .object(let members):
-            return members.values.reduce(0) { $0 + size($1) }
-        default:
-            return 0
-        }
-    }
-
     /// value rendered into at most budget bytes that depend on nothing but
     /// the value: object members in the byte order of their names, and every
     /// name and scalar behind its length, so that no boundary can shift. A
     /// missing value renders as nothing.
-    static func flatten(_ value: Value?, budget: Int) -> [UInt8] {
+    private static func flatten(_ value: Value?, budget: Int) -> [UInt8] {
         var buffer: [UInt8] = []
         if let value, budget > 0 {
             append(value, to: &buffer, budget: budget)
@@ -176,7 +156,7 @@ enum GatewayCachePrefix {
 
     /// Appends content behind its length, cut so that the frame ends within
     /// budget. The length is that of the bytes kept: what lies past the
-    /// budget changes nothing, so a prompt that grows keeps its prefix.
+    /// budget changes nothing, so a prompt that grows keeps its token.
     private static func appendFrame(_ content: [UInt8], to buffer: inout [UInt8], budget: Int) {
         let room = budget - buffer.count - lengthBytes
         guard room > 0 else {
@@ -186,12 +166,12 @@ enum GatewayCachePrefix {
     }
 
     /// content behind its length as a big-endian 32-bit integer
-    static func framed(_ content: [UInt8]) -> [UInt8] {
+    private static func framed(_ content: [UInt8]) -> [UInt8] {
         withUnsafeBytes(of: UInt32(content.count).bigEndian) { Array($0) } + content
     }
 }
 
-extension GatewayCachePrefix.Value {
+extension GatewayCacheHints.Value {
     /// The value that json holds, or nil when json is not one JSON value
     init?(json: Data) {
         var parser = Parser(bytes: [UInt8](json))
@@ -213,7 +193,7 @@ extension GatewayCachePrefix.Value {
         var index = 0
 
         /// Reads the value at index, and leaves index behind it.
-        mutating func value() -> GatewayCachePrefix.Value? {
+        mutating func value() -> GatewayCacheHints.Value? {
             UserCacheSecret.skipWhitespace(in: bytes, index: &index)
             guard index < bytes.count else {
                 return nil
@@ -251,7 +231,7 @@ extension GatewayCachePrefix.Value {
             return Array(text.utf8)
         }
 
-        private mutating func literal(_ text: String, _ value: GatewayCachePrefix.Value) -> GatewayCachePrefix.Value? {
+        private mutating func literal(_ text: String, _ value: GatewayCacheHints.Value) -> GatewayCacheHints.Value? {
             guard bytes[index...].starts(with: text.utf8) else {
                 return nil
             }
@@ -259,9 +239,9 @@ extension GatewayCachePrefix.Value {
             return value
         }
 
-        private mutating func array() -> GatewayCachePrefix.Value? {
+        private mutating func array() -> GatewayCacheHints.Value? {
             index += 1
-            var elements: [GatewayCachePrefix.Value] = []
+            var elements: [GatewayCacheHints.Value] = []
             UserCacheSecret.skipWhitespace(in: bytes, index: &index)
             if index < bytes.count, bytes[index] == UInt8(ascii: "]") {
                 index += 1
@@ -281,9 +261,9 @@ extension GatewayCachePrefix.Value {
             }
         }
 
-        private mutating func object() -> GatewayCachePrefix.Value? {
+        private mutating func object() -> GatewayCacheHints.Value? {
             index += 1
-            var members: [[UInt8]: GatewayCachePrefix.Value] = [:]
+            var members: [[UInt8]: GatewayCacheHints.Value] = [:]
             UserCacheSecret.skipWhitespace(in: bytes, index: &index)
             if index < bytes.count, bytes[index] == UInt8(ascii: "}") {
                 index += 1

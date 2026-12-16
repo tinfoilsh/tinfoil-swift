@@ -2,8 +2,8 @@ import XCTest
 import Foundation
 @testable import Tinfoil
 
-/// How the gateway client prepares a request. The salts and cache prefixes
-/// are the ones tinfoil-go derives for the same bodies, secret and API key,
+/// How the gateway client prepares a request. The secrets and salts are the
+/// ones that the client specification derives from the same root secrets,
 /// so that every SDK scopes the prompt cache alike.
 final class GatewayRequestTests: XCTestCase {
     private func request(
@@ -38,23 +38,22 @@ final class GatewayRequestTests: XCTestCase {
         }
     }
 
-    // Vectors from tinfoil-go's internal/gateway, for the client secret
-    // "client-secret" and the API key "test-key".
-    private static let clientSecretSalt = "9y3eKe8di08vn_xH9QkBgKKe1d1dS69UmzThhrWwVGs"
+    // What a body is sent with under the client secret "client-secret"
+    private static let clientSecret = "z52FPXbsmHT3YIAv4fxzjMcBtbZfBhi_7iWzPJ0E2c0"
+    private static let clientSalt = "XCssFirMmNiP4NUTtAUiE35WFSYYxnReRPCd1o2645I"
 
-    func testTheSaltAndPrefixMatchGo() throws {
+    func testTheBodyIsScopedAndEveryOtherMemberKeepsItsBytes() throws {
         let body = #"{"model":"m","prompt_cache_key":"conversation","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"n":12345678901234567890}"#
         let prepared = try GatewayRequest.prepare(request(body), secret: "client-secret")
 
         XCTAssertEqual(prepared.value(forHTTPHeaderField: GatewayRequest.modelHeader), "m")
-        XCTAssertEqual(
-            prepared.value(forHTTPHeaderField: GatewayRequest.cachePrefixHeader),
-            "3d4f88e3e29e7dc142ea7138dd01212432563ebe335f1ad20477cb00d92ea416"
-        )
+        let hints = try XCTUnwrap(prepared.value(forHTTPHeaderField: GatewayRequest.cacheHintsHeader))
+        XCTAssertTrue(hints.hasPrefix("v=1; p=ac3365d64d93ca8ca00b511ea6a456cb; k="), hints)
+        XCTAssertTrue(hints.hasSuffix("; n=\(body.utf8.count)"), "The size is the body's as the caller gave it: \(hints)")
         let sent = String(decoding: try XCTUnwrap(prepared.httpBody), as: UTF8.self)
         XCTAssertEqual(
             sent,
-            #"{"model":"m","prompt_cache_key":"conversation","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"n":12345678901234567890,"cache_salt":"\#(Self.clientSecretSalt)"}"#,
+            #"{"model":"m","prompt_cache_key":"conversation","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"n":12345678901234567890,"user_cache_secret":"\#(Self.clientSecret)","cache_salt":"\#(Self.clientSalt)"}"#,
             "Every member keeps the caller's bytes, a number beyond 2^53 included."
         )
     }
@@ -67,52 +66,39 @@ final class GatewayRequestTests: XCTestCase {
         XCTAssertNotEqual(prepared.value(forHTTPHeaderField: "Content-Length"), "27")
     }
 
-    func testABodySecretReplacesTheClientsAndNeverLeaves() throws {
-        let body = #"{"model":"m","prompt_cache_key":"conversation","instructions":"follow these","input":"x","user_cache_secret":"body-secret"}"#
+    func testABodySecretIsTheRootSecretAndNeverLeaves() throws {
+        let body = #"{"model":"m","user_cache_secret":"body-secret","instructions":"follow these","input":"x"}"#
         let prepared = try GatewayRequest.prepare(request(body, path: "/v1/responses"), secret: "client-secret")
 
-        XCTAssertEqual(
-            prepared.value(forHTTPHeaderField: GatewayRequest.cachePrefixHeader),
-            "ca3a3ca6cf12efa17a850ffd9252115704a45a60075ecea58d2779e896442d3d",
-            "The prefix is keyed on the body's secret."
-        )
-        let json = try members(prepared)
-        XCTAssertEqual(json["cache_salt"] as? String, "CA8UcB4Ah2nVIoIQtBSU5vvaIoybPy9symLz3b7L0vY")
-        XCTAssertNil(json["user_cache_secret"])
-        XCTAssertFalse(String(decoding: try XCTUnwrap(prepared.httpBody), as: UTF8.self).contains("body-secret"))
-    }
-
-    func testACallersSaltAndPrefixAreReplaced() throws {
-        let body = #"{"model":"m","prompt_cache_key":"conversation","prompt":"just a string","cache_salt":"old"}"#
-        var original = request(body, path: "/v1/completions")
-        original.setValue("caller-prefix", forHTTPHeaderField: GatewayRequest.cachePrefixHeader)
-        let prepared = try GatewayRequest.prepare(original, secret: "client-secret")
-
-        XCTAssertEqual(
-            prepared.value(forHTTPHeaderField: GatewayRequest.cachePrefixHeader),
-            "e696435b37f7cfdac018bfb24e8c79802bf88393135f4f3a8be1ab00c732ce44"
-        )
+        let hints = try XCTUnwrap(prepared.value(forHTTPHeaderField: GatewayRequest.cacheHintsHeader))
+        XCTAssertTrue(hints.hasPrefix("v=1; p=aeb06ac60366e89c1542c1bbcfdf7dad; "), "The hints are keyed on the body's secret: \(hints)")
         XCTAssertEqual(
             String(decoding: try XCTUnwrap(prepared.httpBody), as: UTF8.self),
-            #"{"model":"m","prompt_cache_key":"conversation","prompt":"just a string","cache_salt":"\#(Self.clientSecretSalt)"}"#
+            #"{"model":"m","user_cache_secret":"I5sCgwZDIa_CylxDiGvV-0Gd6fwygxiMNGIjg-H2GDE","instructions":"follow these","input":"x","cache_salt":"Ep-1Igsk5nYeVQz5XaEg8w5T5a1kJDKqOLfLGiyvERg"}"#,
+            "The secret that is sent takes the place of the caller's."
         )
     }
 
-    func testARequestThatIsNotKeyedHasNoPrefix() throws {
-        var original = request(#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#)
-        original.setValue("caller-prefix", forHTTPHeaderField: GatewayRequest.cachePrefixHeader)
+    func testACallersSaltAndHintsAreReplaced() throws {
+        let body = #"{"model":"m","cache_salt":"old","prompt":"just a string"}"#
+        var original = request(body, path: "/v1/completions")
+        original.setValue("caller-hints", forHTTPHeaderField: GatewayRequest.cacheHintsHeader)
         let prepared = try GatewayRequest.prepare(original, secret: "client-secret")
-        XCTAssertNil(prepared.value(forHTTPHeaderField: GatewayRequest.cachePrefixHeader), "A caller's prefix is dropped with a secret.")
-        XCTAssertEqual(try members(prepared)["cache_salt"] as? String, Self.clientSecretSalt)
+
+        XCTAssertTrue(try XCTUnwrap(prepared.value(forHTTPHeaderField: GatewayRequest.cacheHintsHeader)).hasPrefix("v=1; p="))
+        XCTAssertEqual(
+            String(decoding: try XCTUnwrap(prepared.httpBody), as: UTF8.self),
+            #"{"model":"m","cache_salt":"\#(Self.clientSalt)","prompt":"just a string","user_cache_secret":"\#(Self.clientSecret)"}"#
+        )
     }
 
     func testWithoutASecretTheBodyIsUnchanged() throws {
         let body = #"{"model":"m", "messages":[{"role":"user","content":"hi"}]}"#
         var original = request(body)
-        original.setValue("caller-prefix", forHTTPHeaderField: GatewayRequest.cachePrefixHeader)
+        original.setValue("caller-hints", forHTTPHeaderField: GatewayRequest.cacheHintsHeader)
         let prepared = try GatewayRequest.prepare(original, secret: "")
         XCTAssertEqual(prepared.httpBody, Data(body.utf8))
-        XCTAssertEqual(prepared.value(forHTTPHeaderField: GatewayRequest.cachePrefixHeader), "caller-prefix")
+        XCTAssertEqual(prepared.value(forHTTPHeaderField: GatewayRequest.cacheHintsHeader), "caller-hints")
         XCTAssertEqual(prepared.value(forHTTPHeaderField: GatewayRequest.modelHeader), "m")
     }
 
@@ -181,13 +167,6 @@ final class GatewayRequestTests: XCTestCase {
             secret: ""
         )
         XCTAssertEqual(prepared.value(forHTTPHeaderField: GatewayRequest.modelHeader), "whisper")
-    }
-
-    func testBearerCredential() {
-        XCTAssertEqual(GatewayRequest.bearerCredential("Bearer key"), "key")
-        XCTAssertEqual(GatewayRequest.bearerCredential("  bearer   key  "), "key")
-        XCTAssertEqual(GatewayRequest.bearerCredential("Basic key"), "")
-        XCTAssertEqual(GatewayRequest.bearerCredential("Bearer"), "")
     }
 
     // MARK: - Multipart

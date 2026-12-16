@@ -1,11 +1,10 @@
-import CryptoKit
 import Foundation
 
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
 
-/// A replica that the gateway selected for a caller: the label that the
+/// A replica that the gateway selected for a request: the label that the
 /// gateway names it by, what the gateway says to verify it against, and its
 /// attestation document for the nonce that the gateway was asked with. All
 /// of it is untrusted. A label stands where a catalog's host stands and is
@@ -17,68 +16,25 @@ struct GatewaySelection: Sendable {
     let document: Data
 }
 
-/// Who a gateway selects replicas for: the requests for one model under one
-/// `Authorization` header, since a gateway may serve two credentials from
-/// different replicas. It lasts as long as its request, whose request for a
-/// replica carries the header; what is kept of a caller is its `key`.
+/// What a gateway selects a replica by: a request's model, its
+/// `Authorization` header and its cache hints, each empty when the request
+/// has none.
 struct GatewayCaller: Equatable, Sendable {
     let model: String
-    /// The request's `Authorization` header, or empty without one
     let authorization: String
+    let hints: String
 
-    /// What a caller's replicas are kept under: the model and a digest of
-    /// the `Authorization` header, so that no credential is kept after the
-    /// request that carried it
+    /// What a replica is remembered under: the model and the cache hints
+    /// without the size of the body, which grows with a conversation. The
+    /// credential is no part of it.
     struct Key: Hashable, Sendable {
         let model: String
-        /// The SHA-256 digest of the header
-        let credential: Data
+        let hints: String
     }
 
     var key: Key {
-        Key(model: model, credential: Data(SHA256.hash(data: Data(authorization.utf8))))
-    }
-}
-
-/// The replicas that a gateway named for each caller and that verified,
-/// oldest first. A full table gives up one other caller's replicas for a new
-/// caller, and a caller's full list its oldest replica for a new one. A
-/// replica that the client stops keeping is dropped for every caller.
-struct GatewayCallerReplicas {
-    static let maximumCallers = 1024
-    static let maximumReplicas = 64
-
-    private(set) var known: [GatewayCaller.Key: [GatewayRouter.Replica]] = [:]
-
-    func of(_ caller: GatewayCaller.Key) -> [GatewayRouter.Replica] {
-        known[caller] ?? []
-    }
-
-    mutating func learn(_ replica: GatewayRouter.Replica, for caller: GatewayCaller.Key) {
-        var replicas = of(caller)
-        guard !replicas.contains(replica) else {
-            return
-        }
-        if known[caller] == nil, known.count >= Self.maximumCallers, let other = known.keys.first {
-            known[other] = nil
-        }
-        if replicas.count >= Self.maximumReplicas {
-            replicas.removeFirst()
-        }
-        replicas.append(replica)
-        known[caller] = replicas
-    }
-
-    mutating func forget(_ replica: GatewayRouter.Replica, for caller: GatewayCaller.Key) {
-        let rest = of(caller).filter { $0 != replica }
-        known[caller] = rest.isEmpty ? nil : rest
-    }
-
-    /// Drops replica from the replicas of every caller.
-    mutating func forget(_ replica: GatewayRouter.Replica) {
-        for caller in known.keys {
-            forget(replica, for: caller)
-        }
+        let size = hints.range(of: GatewayCacheHints.sizeMember, options: .backwards)
+        return Key(model: model, hints: String(hints[..<(size?.lowerBound ?? hints.endIndex)]))
     }
 }
 
@@ -157,11 +113,11 @@ enum GatewaySelector {
         return url
     }
 
-    /// Asks the gateway at base for a replica for caller's request with
-    /// prefix, leaving out the replicas labeled in exclude, and returns its
-    /// answer for nonce. The request carries the model, and the credential
-    /// and the cache prefix when the caller's request has them, since the
-    /// gateway selects as it routes a request with these headers. An answer
+    /// Asks the gateway at base for a replica for caller's request, leaving
+    /// out the replicas labeled in exclude, and returns its answer for
+    /// nonce. The request carries the model, and the credential and the
+    /// cache hints when the caller's request has them, since the gateway
+    /// selects as it routes a request with these headers. An answer
     /// with a client or server error status is thrown as a `GatewayRefusal`,
     /// whose error is a configuration error for a model that the gateway
     /// does not serve and a network error for any other status. Any other
@@ -170,7 +126,6 @@ enum GatewaySelector {
     static func select(
         at base: URL,
         for caller: GatewayCaller,
-        prefix: String,
         nonce: Data,
         exclude: [String],
         get: Get
@@ -179,8 +134,8 @@ enum GatewaySelector {
         if !caller.authorization.isEmpty {
             headers[credentialHeader] = caller.authorization
         }
-        if !prefix.isEmpty {
-            headers[GatewayRequest.cachePrefixHeader] = prefix
+        if !caller.hints.isEmpty {
+            headers[GatewayRequest.cacheHintsHeader] = caller.hints
         }
         let asked = try url(base, nonce: nonce, exclude: exclude)
         let answer = try await get(asked, headers)

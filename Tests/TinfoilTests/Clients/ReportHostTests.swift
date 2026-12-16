@@ -116,9 +116,8 @@ final class ReportHostTests: XCTestCase {
         // The replica that the model's order tries first rejects, so that
         // both replicas are tried.
         let hosts = ["a.example", "b.example"]
-        let order = GatewayRouter.rank(hosts, prefix: "m", first: "")
         let network = FakeNetwork { url, _ in
-            FakeNetwork.document(url.host == order[0] ? "reject" : "ok", for: url)
+            FakeNetwork.document(url.host == hosts[0] ? "reject" : "ok", for: url)
         }
         let base = URL(string: "https://gw.example/")!
         let attestor = Attestor(verifier: FakeVerifier(), fetch: { try network.fetch($0) }, retryDelay: 0)
@@ -139,12 +138,12 @@ final class ReportHostTests: XCTestCase {
         )
 
         let ensured = try await router.ensureVerified(model: "m")
-        XCTAssertEqual(try jsonHost(ensured), order[1])
+        XCTAssertEqual(try jsonHost(ensured), hosts[1])
         let verified = try await router.reverify(model: "m")
-        XCTAssertEqual(try jsonHost(verified), order[1])
+        XCTAssertEqual(try jsonHost(verified), hosts[1])
         let entries = await router.replicaVerifications
         XCTAssertEqual(entries.map(\.host), hosts, "Both replicas were tried.")
-        XCTAssertNotNil(entries.first { $0.host == order[0] }?.lastAttempt.error?.verificationError, "The first replica was rejected.")
+        XCTAssertNotNil(entries.first { $0.host == hosts[0] }?.lastAttempt.error?.verificationError, "The first replica was rejected.")
         for entry in entries {
             switch entry.lastAttempt {
             case .success(let report):

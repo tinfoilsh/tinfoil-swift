@@ -14,14 +14,16 @@ import FoundationNetworking
 /// one for the model list, is refused with `TinfoilError.configurationError`
 /// before the gateway is asked for a replica.
 ///
-/// The gateway selects a caller's first replica of a model, a caller being
-/// the model together with the request's `Authorization` header: the client
-/// asks it for one when it knows none, verifies the attestation document
-/// that comes with the answer under its own policy before it seals anything,
-/// and then seals to the replicas that the gateway names for the caller.
-/// The client keeps a caller's replicas under a digest of the header, not
-/// the header itself. With the `catalog` option, the client selects among
-/// the catalog's hosts instead.
+/// The gateway selects a request's replica. The client remembers one replica
+/// for each model and value of the `X-Tinfoil-Cache-Hints` header without
+/// its size member, or for the model alone when a request has no such
+/// header, and for at most 1024 of them, the least recently used given up
+/// first. It asks the gateway for a replica when it remembers none, verifies
+/// the attestation document that comes with the answer under its own policy
+/// before it seals anything, and follows the gateway when it names another
+/// replica for a request. The credential is no part of what it remembers a
+/// replica by. With the `catalog` option, the client selects among the
+/// catalog's hosts instead.
 ///
 /// When the gateway refuses to select a replica for a request, for example
 /// with `404` for a model that it does not serve or with `503` for one
@@ -112,8 +114,8 @@ public final class GatewayHTTPClient: Sendable {
             source = .catalog(catalog)
         } else {
             let ask = get ?? GatewaySelector.get()
-            source = .gateway { caller, prefix, nonce, exclude in
-                try await GatewaySelector.select(at: base, for: caller, prefix: prefix, nonce: nonce, exclude: exclude, get: ask)
+            source = .gateway { caller, nonce, exclude in
+                try await GatewaySelector.select(at: base, for: caller, nonce: nonce, exclude: exclude, get: ask)
             }
         }
         let origin = URLHelpers.origin(from: base.absoluteString)
@@ -198,8 +200,8 @@ public final class GatewayHTTPClient: Sendable {
 
     /// Returns the report of a verification that is valid now of a replica
     /// serving model, verifying replicas only if needed. When the gateway
-    /// selects, the replica is one that it names for a caller without a
-    /// credential.
+    /// selects, the replica is the one that the client remembers for the
+    /// model alone, which the gateway is asked for without a credential.
     @discardableResult
     public func ensureVerified(model: String) async throws -> VerificationReport {
         try await router.ensureVerified(model: model)
@@ -327,15 +329,15 @@ public struct GatewayOptions: Sendable {
     /// clients share, so cache hits aren't shared across processes; pass one
     /// to keep it stable. A non-empty `user_cache_secret` string in a
     /// request's JSON body overrides it, so that a server can scope the cache
-    /// to each end user. In a request with an `application/json` object body,
-    /// the secret is replaced by a salt derived from it and an identity; any
-    /// other body is sent as written, sealed to the verified replica. Use an
-    /// opaque random value, not a raw user ID or API key: the gateway sees a
-    /// cache prefix keyed on it, and could test guesses of a guessable secret
-    /// and then of the prompt. The identity is the request's Bearer
-    /// credential, or the subject of a credential that is an access token (a
-    /// JWT of the type `at+jwt`), which the client reads without verifying
-    /// the token, so that a caller keeps its cache when its token is renewed.
+    /// to each end user. The secret itself is not sent: in a request with an
+    /// `application/json` object body to an endpoint whose prompts are
+    /// cached, the client sets `user_cache_secret` and `cache_salt` to values
+    /// derived from it alone, and sends cache hints that are keyed on it; any
+    /// other body is sent as written, sealed to the verified replica. No
+    /// credential enters a derivation, so give one secret only to callers
+    /// that may share a cache. Use an opaque random value, not a raw user ID
+    /// or API key: the gateway sees the cache hints, and could test guesses
+    /// of a guessable secret and then of the prompt.
     public var userCacheSecret: String?
     /// Called with each replica's verified facts before its keys are used;
     /// throw to reject it, and the next
@@ -349,8 +351,7 @@ public struct GatewayOptions: Sendable {
     /// replica among the hosts that the catalog lists for the model, for
     /// every credential, and never asks the gateway to select. With nil the
     /// gateway selects: the client asks it for a replica, which comes with
-    /// its attestation document, when it knows none for a caller, and then
-    /// uses the replicas that the gateway names.
+    /// its attestation document, when it remembers none for a request.
     public var catalog: (@Sendable () -> Catalog)?
 
     public init(

@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 #if canImport(FoundationNetworking)
@@ -6,37 +5,22 @@ import FoundationNetworking
 #endif
 
 /// How the gateway client prepares a request before routing it: the model it
-/// names goes in a header, and a prompt-cache scope is derived on the client,
-/// since no router sits between a gateway client and the engine.
+/// names goes in a header, and on an endpoint whose prompts are cached the
+/// body gets its cache secret and salt and the request its cache hints.
 enum GatewayRequest {
     static let modelHeader = "X-Tinfoil-Model"
-    static let cachePrefixHeader = "X-Tinfoil-Cache-Prefix"
+    static let cacheHintsHeader = "X-Tinfoil-Cache-Hints"
     static let sealHeader = "X-Tinfoil-Seal"
-    static let cacheSaltField = "cache_salt"
     static let maximumMultipartBytes = 64 << 20
     /// What the path of a request for the model list ends with
     static let modelsSuffix = "/models"
 
-    // The salt and the cache-prefix key are derived from the secret and the
-    // caller's identity under these labels, as every SDK derives them.
-    private static let cacheSaltDomainTag = "tinfoil/client-cache-salt/v2"
-    private static let cacheRouteDomainTag = "tinfoil/client-cache-route/v3"
-
-    // An access token is a JWT of accessTokenParts parts whose header names
-    // the type accessTokenType, with or without mediaTypePrefix.
-    private static let accessTokenParts = 3
-    private static let accessTokenType = "at+jwt"
-    private static let mediaTypePrefix = "application/"
-    // Standard base64 pads its text to a multiple of this many characters.
-    private static let base64BlockCharacters = 4
-
     /// Returns request ready to route. A POST with a JSON object body gets the
     /// model header from its `model` member, unless the caller set one, and,
-    /// on an endpoint whose prompts are cached, a `cache_salt` member in place
-    /// of any `user_cache_secret`, with a cache-prefix header that keeps a
-    /// conversation whose prompt reaches `GatewayCachePrefix.minimumPromptBytes`,
-    /// or that sets a `prompt_cache_key`, on one replica, so the secret itself
-    /// is not sent.
+    /// on an endpoint whose prompts are cached, the `user_cache_secret` and
+    /// `cache_salt` members that are derived from its root secret, which
+    /// itself is not sent, with the cache hints header, by which a gateway
+    /// keeps a conversation on one replica.
     /// A multipart upload without a model header must carry exactly one
     /// `model` field. Other requests are returned unchanged.
     static func prepare(_ request: URLRequest, secret: String) throws -> URLRequest {
@@ -75,8 +59,9 @@ enum GatewayRequest {
            let model = members.string("model"), !model.isEmpty {
             prepared.setValue(model, forHTTPHeaderField: modelHeader)
         }
-        if scoped {
-            let scopedBody = scopeCache(&prepared, path: request.url?.path ?? "", members: members, clientSecret: secret)
+        if scoped, let (scopedBody, root) = UserCacheSecret.scope(members, clientSecret: secret) {
+            let hints = GatewayCacheHints.value(secret: root, path: request.url?.path ?? "", members: members, size: body.count)
+            prepared.setValue(hints, forHTTPHeaderField: cacheHintsHeader)
             prepared.httpBody = scopedBody
             if prepared.value(forHTTPHeaderField: "Content-Length") != nil {
                 prepared.setValue(String(scopedBody.count), forHTTPHeaderField: "Content-Length")
@@ -102,109 +87,12 @@ enum GatewayRequest {
     /// read a different repeat from the one the client read, so the model it
     /// verified, or the cache scope it derived, could differ from the one used.
     private static func refuseRepeatedMembers(_ members: JSONObjectMembers) throws {
-        let repeated = ["model", UserCacheSecret.bodyField, cacheSaltField].filter { name in
-            members.all.filter { $0.key == name }.count > 1
-        }
+        let repeated = ["model", UserCacheSecret.bodyField, UserCacheSecret.saltField].filter(members.repeats)
         guard !repeated.isEmpty else {
             return
         }
         let names = repeated.map { "\"\($0)\"" }.joined(separator: ", ")
         throw TinfoilError.configuration("request body repeats the \(names) member\(repeated.count > 1 ? "s" : "")")
-    }
-
-    /// Replaces the body's `user_cache_secret` with the `cache_salt` derived
-    /// from it, or from the client's secret when the body has no non-empty
-    /// string one, and sets the cache-prefix header of a request to path.
-    /// Without a secret the body is returned unchanged. Every other member
-    /// keeps the caller's bytes.
-    private static func scopeCache(_ request: inout URLRequest, path: String, members: JSONObjectMembers, clientSecret: String) -> Data {
-        let bodySecret = members.string(UserCacheSecret.bodyField) ?? ""
-        let secret = bodySecret.isEmpty ? clientSecret : bodySecret
-        guard !secret.isEmpty else {
-            return members.body
-        }
-        let identity = Data(cacheIdentity(bearerCredential(request.value(forHTTPHeaderField: "Authorization") ?? "")).utf8)
-        let salt = derive(secret: secret, identity: identity, tag: cacheSaltDomainTag)
-        request.setValue(nil, forHTTPHeaderField: cachePrefixHeader)
-        if let input = GatewayCachePrefix.input(path: path, members: members) {
-            let key = SymmetricKey(data: derive(secret: secret, identity: identity, tag: cacheRouteDomainTag))
-            let prefix = HMAC<SHA256>.authenticationCode(for: input, using: key)
-            request.setValue(prefix.map { String(format: "%02x", $0) }.joined(), forHTTPHeaderField: cachePrefixHeader)
-        }
-        let encodedSalt = salt.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-        return members.replacing(
-            removing: UserCacheSecret.bodyField,
-            setting: cacheSaltField,
-            to: Data("\"\(encodedSalt)\"".utf8)
-        )
-    }
-
-    private static func derive(secret: String, identity: Data, tag: String) -> Data {
-        let key = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: SymmetricKey(data: Data(secret.utf8)),
-            salt: identity,
-            info: Data(tag.utf8),
-            outputByteCount: SHA256.byteCount
-        )
-        return key.withUnsafeBytes { Data($0) }
-    }
-
-    /// The credential of a Bearer authorization, whose scheme is
-    /// case-insensitive, and "" for any other scheme
-    static func bearerCredential(_ authorization: String) -> String {
-        let trimmed = authorization.trimmingCharacters(in: .whitespaces)
-        guard let space = trimmed.firstIndex(of: " "),
-              trimmed[..<space].caseInsensitiveCompare("Bearer") == .orderedSame
-        else {
-            return ""
-        }
-        return trimmed[trimmed.index(after: space)...].trimmingCharacters(in: .whitespaces)
-    }
-
-    /// Whom the cache salt and the cache prefix of a request with credential
-    /// are derived for: the subject of an access token, so that a caller
-    /// keeps both when its token is renewed, as it does behind Tinfoil's
-    /// inference router, and the credential itself otherwise. Nothing in the
-    /// token is verified, and the subject authorizes nothing: the replica
-    /// verifies the token before it serves the request.
-    private static func cacheIdentity(_ credential: String) -> String {
-        let parts = credential.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == accessTokenParts,
-              let signature = base64URLDecoded(parts[2]), !signature.isEmpty,
-              let type = tokenMember(parts[0], "typ")?.lowercased(),
-              type == accessTokenType || type == mediaTypePrefix + accessTokenType,
-              let subject = tokenMember(parts[1], "sub"), !subject.isEmpty
-        else {
-            return credential
-        }
-        return subject
-    }
-
-    /// The string member name of the JSON object that part encodes in
-    /// unpadded base64url, or nil when part encodes no such object or the
-    /// object has no such string
-    private static func tokenMember(_ part: Substring, _ name: String) -> String? {
-        guard let decoded = base64URLDecoded(part) else {
-            return nil
-        }
-        return JSONObjectMembers(decoded)?.string(name)
-    }
-
-    /// The bytes that text encodes in unpadded base64url, or nil
-    private static func base64URLDecoded(_ text: Substring) -> Data? {
-        // The standard alphabet's two other characters and its padding are
-        // not base64url.
-        guard !text.contains(where: { "+/=".contains($0) }) else {
-            return nil
-        }
-        let standard = text
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let padding = (base64BlockCharacters - standard.utf8.count % base64BlockCharacters) % base64BlockCharacters
-        return Data(base64Encoded: standard + String(repeating: "=", count: padding))
     }
 
     /// The media type, lowercased, and its parameters, or nil for a header
@@ -355,37 +243,6 @@ struct JSONObjectMembers {
             written.append(Data("\"\(name)\":".utf8) + value)
         }
         return Data("{".utf8) + Data(written.joined(separator: Data(",".utf8))) + Data("}".utf8)
-    }
-
-    /// The object without any member named removed, and with every member
-    /// named set given value, or one added at the end. Every other member
-    /// keeps its key and value as written.
-    func replacing(removing removed: String, setting name: String, to value: Data) -> Data {
-        var output = Data("{".utf8)
-        var wroteSet = false
-        var first = true
-        func append(_ key: Data, _ value: Data) {
-            if !first {
-                output.append(UInt8(ascii: ","))
-            }
-            first = false
-            output.append(key)
-            output.append(UInt8(ascii: ":"))
-            output.append(value)
-        }
-        for member in all where member.key != removed {
-            if member.key == name {
-                append(Data(bytes[member.rawKey]), value)
-                wroteSet = true
-            } else {
-                append(Data(bytes[member.rawKey]), Data(bytes[member.value]))
-            }
-        }
-        if !wroteSet {
-            append(Data("\"\(name)\"".utf8), value)
-        }
-        output.append(UInt8(ascii: "}"))
-        return output
     }
 
     /// Where the value starting at start ends: a string or container by

@@ -647,7 +647,16 @@ final class GatewayClientTests: XCTestCase {
 
             let asked = StubURLProtocol.requests
             XCTAssertEqual(asked.map(\.url?.path), ["/mount/replica-attestation"], "Only the request for a replica reaches the gateway.")
-            XCTAssertEqual(asked.first?.value(forHTTPHeaderField: "Authorization"), "Bearer key")
+            let carried = [
+                "Authorization": "Bearer key",
+                GatewayRequest.modelHeader: "m",
+                GatewayRequest.cacheHintsHeader: "v=1; p=2887dac03c29918ecc3f73d87cbdcb32; n=27",
+                DocumentFetcher.sdkNameHeader: TinfoilConstants.sdkName,
+                DocumentFetcher.sdkVersionHeader: TinfoilConstants.sdkVersion,
+            ]
+            for (name, value) in carried {
+                XCTAssertEqual(asked.first?.value(forHTTPHeaderField: name), value, name)
+            }
             let replicas = await client.replicas
             XCTAssertTrue(replicas.isEmpty, "No replica is verified.")
             await client.close()

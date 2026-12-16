@@ -8,7 +8,7 @@ import Foundation
 final class GatewayRouterTests: XCTestCase {
     private static let base = URL(string: "https://gw.example/v1/")!
     /// Enough requests for a random choice to reach more than one replica
-    private static let floorRequests = 32
+    private static let spreadRequests = 32
 
     /// A replica that verifies unless told not to and answers each send from
     /// a script, recording what it was sent.
@@ -163,13 +163,13 @@ final class GatewayRouterTests: XCTestCase {
         }
     }
 
-    private func chat(_ model: String = "m", prefix: String? = nil) -> URLRequest {
+    private func chat(_ model: String = "m", hints: String? = nil) -> URLRequest {
         var request = URLRequest(url: URL(string: "chat/completions", relativeTo: Self.base)!)
         request.httpMethod = "POST"
         request.httpBody = Data(#"{"model":"\#(model)","messages":[]}"#.utf8)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let prefix {
-            request.setValue(prefix, forHTTPHeaderField: GatewayRequest.cachePrefixHeader)
+        if let hints {
+            request.setValue(hints, forHTTPHeaderField: GatewayRequest.cacheHintsHeader)
         }
         return request
     }
@@ -190,50 +190,40 @@ final class GatewayRouterTests: XCTestCase {
         }
     }
 
-    // MARK: - Ranking
-
-    /// The order tinfoil-go ranks the same hosts in, so that every SDK keeps a
-    /// conversation on the same replica.
-    func testRendezvousRankingMatchesGo() {
-        let hosts = ["a.example", "b.example", "c.example", "d.example"]
-        XCTAssertEqual(GatewayRouter.rank(hosts, prefix: "prefix-1", first: ""), ["a.example", "b.example", "d.example", "c.example"])
-        XCTAssertEqual(GatewayRouter.rank(hosts, prefix: "m", first: ""), ["d.example", "b.example", "c.example", "a.example"])
-        XCTAssertEqual(GatewayRouter.rank(hosts, prefix: "m", first: "c.example"), ["c.example", "d.example", "b.example", "a.example"])
-        XCTAssertEqual(GatewayRouter.rank(hosts, prefix: "m", first: "elsewhere.example"), ["d.example", "b.example", "c.example", "a.example"])
-        XCTAssertEqual(Set(GatewayRouter.rank(hosts, prefix: "", first: "")), Set(hosts))
-    }
-
     // MARK: - Routing
 
     func testARequestIsSealedToAVerifiedReplicaOfItsModel() async throws {
         let harness = Harness()
         let router = try harness.router()
-        let response = try await router.open(chat(prefix: "m"))
+        let response = try await router.open(chat())
 
         XCTAssertEqual(response.response.statusCode, 200)
         let replica = try XCTUnwrap(harness.replicas.first)
-        XCTAssertEqual(replica.replica, GatewayRouter.Replica(host: "d.example", reference: "tinfoilsh/model-repo", pinnedModel: "m"))
+        let host = replica.replica.host
+        XCTAssertEqual(harness.catalog["m"]?.hosts.contains(host), true, "The replica is one of the model's hosts.")
+        XCTAssertEqual(replica.replica, GatewayRouter.Replica(host: host, reference: "tinfoilsh/model-repo", pinnedModel: "m"))
         let sent = try XCTUnwrap(replica.sent.first)
-        XCTAssertEqual(sent.value(forHTTPHeaderField: GatewayRequest.sealHeader), "d.example")
+        XCTAssertEqual(sent.value(forHTTPHeaderField: GatewayRequest.sealHeader), host)
         XCTAssertEqual(sent.value(forHTTPHeaderField: GatewayRequest.modelHeader), "m")
         XCTAssertEqual(sent.url?.absoluteString, "https://gw.example/v1/chat/completions")
 
         let current = await router.replicaVerifications
-        XCTAssertEqual(current.map(\.host), ["d.example"])
+        XCTAssertEqual(current.map(\.host), [host])
         XCTAssertEqual(current.first?.models, ["m"])
         XCTAssertEqual(current.first?.reference, "tinfoilsh/model-repo")
     }
 
     func testAReplicaThatFailsVerificationIsSkipped() async throws {
         let harness = Harness()
-        harness.failing = ["d.example", "b.example"]
+        harness.failing = ["a.example", "b.example", "d.example"]
         let router = try harness.router()
-        _ = try await router.open(chat(prefix: "m"))
+        _ = try await router.open(chat())
         XCTAssertEqual(harness.sealedTo, ["c.example"], "Nothing is sealed to a replica that failed verification.")
 
         // Each replica tried keeps its own last attempt, failed ones included.
         let attempts = await router.replicaVerifications
-        XCTAssertEqual(attempts.map(\.host), ["b.example", "c.example", "d.example"])
+        XCTAssertEqual(attempts.map(\.host), harness.replicas.map(\.replica.host).sorted())
+        XCTAssertEqual(harness.replicas.last?.replica.host, "c.example", "The hosts are tried until one verifies.")
         for entry in attempts {
             if entry.host == "c.example" {
                 XCTAssertNotNil(entry.lastAttempt.report, "c.example verified.")
@@ -247,25 +237,32 @@ final class GatewayRouterTests: XCTestCase {
         let harness = Harness()
         harness.failing = ["a.example", "b.example", "c.example", "d.example"]
         let router = try harness.router()
-        await assertError({ $0.message == "a.example failed verification" }) { try await router.open(self.chat(prefix: "m")) }
+        await assertError({ $0.message == "\(harness.replicas.last?.replica.host ?? "") failed verification" }) { try await router.open(self.chat()) }
+        XCTAssertEqual(harness.replicas.count, 4, "Every host is tried.")
         XCTAssertTrue(harness.sealedTo.isEmpty)
     }
 
     func testTheGatewaysRerouteIsFollowedAndRemembered() async throws {
         let harness = Harness()
+        // The gateway routes the model's requests to a.example alone, which
+        // the catalog does not list at first.
+        let entry = try XCTUnwrap(harness.catalog["m"])
+        harness.catalog["m"] = CatalogEntry(repo: entry.repo, hosts: entry.hosts.filter { $0 != "a.example" })
         harness.respond = { request in
-            request.value(forHTTPHeaderField: GatewayRequest.sealHeader) == "d.example"
-                ? (412, [GatewayRequest.sealHeader: "a.example"])
-                : (200, [:])
+            request.value(forHTTPHeaderField: GatewayRequest.sealHeader) == "a.example"
+                ? (200, [:])
+                : (412, [GatewayRequest.sealHeader: "a.example"])
         }
         let router = try harness.router()
-        let response = try await router.open(chat(prefix: "m"))
+        let response = try await router.open(chat())
         XCTAssertEqual(response.response.statusCode, 200)
-        XCTAssertEqual(harness.sealedTo, ["d.example", "a.example"], "The request is sealed again to the replica the gateway chose.")
+        XCTAssertEqual(harness.sealedTo.count, 2)
+        XCTAssertEqual(harness.sealedTo.last, "a.example", "The request is sealed again to the replica the gateway chose.")
 
-        _ = try await router.open(chat(prefix: "m"))
-        XCTAssertEqual(harness.sealedTo.last, "a.example", "The reroute is remembered for the prefix.")
-        XCTAssertEqual(harness.sealedTo.filter { $0 == "d.example" }.count, 1)
+        harness.catalog["m"] = entry
+        _ = try await router.open(chat())
+        XCTAssertEqual(harness.sealedTo.suffix(2), ["a.example", "a.example"], "The replica that the request was moved to is remembered for the next.")
+        XCTAssertEqual(harness.sealedTo.count, 3)
     }
 
     func testAReplicaTheGatewayReroutesToIsVerifiedFirst() async throws {
@@ -274,9 +271,9 @@ final class GatewayRouterTests: XCTestCase {
         harness.respond = { _ in (412, [GatewayRequest.sealHeader: "a.example"]) }
         let router = try harness.router()
         await assertError({ $0.message == "following gateway route to enclave a.example: a.example failed verification" }) {
-            try await router.open(self.chat(prefix: "m"))
+            try await router.open(self.chat())
         }
-        XCTAssertEqual(harness.sealedTo, ["d.example"])
+        XCTAssertEqual(harness.sealedTo.count, 1)
     }
 
     /// A reroute names a replica by a label, as the gateway's answer to a
@@ -292,9 +289,9 @@ final class GatewayRouterTests: XCTestCase {
                     return $0.message == "following gateway route to enclave \(label): the gateway named the replica by an invalid label"
                 }
                 return false
-            }) { try await router.open(self.chat(prefix: "m")) }
-            XCTAssertEqual(harness.replicas.map(\.replica.host), ["d.example"], "No replica is made for \(label).")
-            XCTAssertEqual(harness.sealedTo, ["d.example"])
+            }) { try await router.open(self.chat()) }
+            XCTAssertEqual(harness.replicas.count, 1, "No replica is made for \(label).")
+            XCTAssertEqual(harness.sealedTo, harness.replicas.map(\.replica.host))
         }
     }
 
@@ -310,7 +307,7 @@ final class GatewayRouterTests: XCTestCase {
         await assertError({
             if case .networkError = $0 { return $0.message.hasPrefix("gateway kept routing away") }
             return false
-        }) { try await router.open(self.chat(prefix: "m")) }
+        }) { try await router.open(self.chat()) }
         XCTAssertEqual(harness.sealedTo.count, 1 + GatewayRouter.maximumSealRedirects)
     }
 
@@ -320,54 +317,42 @@ final class GatewayRouterTests: XCTestCase {
         let harness = Harness()
         harness.respond = { _ in
             withUnsafeCurrentTask { $0?.cancel() }
-            return (412, [GatewayRequest.sealHeader: "a.example"])
+            return (412, [GatewayRequest.sealHeader: "e.example"])
         }
         let router = try harness.router()
         do {
-            _ = try await router.open(chat(prefix: "m"))
+            _ = try await router.open(chat())
             XCTFail("expected the cancellation")
         } catch is CancellationError {
         }
-        XCTAssertEqual(harness.sealedTo, ["d.example"])
+        XCTAssertEqual(harness.sealedTo.count, 1)
     }
 
     func testA412WithoutAnotherReplicaIsReturned() async throws {
         let harness = Harness()
         harness.respond = { request in (412, [GatewayRequest.sealHeader: request.value(forHTTPHeaderField: GatewayRequest.sealHeader)!]) }
-        let response = try await harness.router().open(chat(prefix: "m"))
+        let response = try await harness.router().open(chat())
         XCTAssertEqual(response.response.statusCode, 412)
         XCTAssertEqual(harness.sealedTo.count, 1)
     }
 
-    /// A prompt under the prefix floor goes to any replica, as a request
-    /// without a prefix does; a prompt at the floor goes to its prefix's
-    /// replica.
-    func testPromptsUnderTheFloorAreNotKeptOnOneReplica() async throws {
-        let hosts = ["a.example", "b.example", "c.example", "d.example"]
-        // The replica that a new client seals a chat request with prompt to,
-        // and the request's cache prefix.
-        func sealedTo(_ prompt: String) async throws -> (host: String, prefix: String) {
-            let harness = Harness()
-            var request = chat()
-            request.httpBody = Data(#"{"model":"m","messages":[{"role":"user","content":"\#(prompt)"}]}"#.utf8)
-            _ = try await harness.router(secret: "test-secret").open(request)
-            let sent = try XCTUnwrap(harness.replicas.first { !$0.sent.isEmpty }?.sent.first)
-            return (try XCTUnwrap(harness.sealedTo.first), sent.value(forHTTPHeaderField: GatewayRequest.cachePrefixHeader) ?? "")
+    /// With a catalog, a request goes to the host that the router remembers
+    /// for it, and the requests that it remembers none for are spread over
+    /// the hosts of the model's entry.
+    func testACatalogsHostsAreSpreadOverAndRemembered() async throws {
+        let harness = Harness()
+        let router = try harness.router()
+        for turn in 0..<Self.spreadRequests {
+            _ = try await router.open(chat(hints: "v=1; p=a; n=\(turn)"))
         }
+        XCTAssertEqual(Set(harness.sealedTo).count, 1, "A conversation stays on one host.")
 
         var picked: Set<String> = []
-        for _ in 0..<Self.floorRequests {
-            let (host, prefix) = try await sealedTo("hello")
-            XCTAssertEqual(prefix, "")
-            picked.insert(host)
+        for number in 0..<Self.spreadRequests {
+            _ = try await router.open(chat(hints: "v=1; p=\(number); n=1"))
+            picked.insert(try XCTUnwrap(harness.sealedTo.last))
         }
-        XCTAssertGreaterThan(picked.count, 1, "A short prompt is sent to more than one replica.")
-
-        for _ in 0..<Self.floorRequests {
-            let (host, prefix) = try await sealedTo(String(repeating: "x", count: GatewayCachePrefix.minimumPromptBytes))
-            XCTAssertFalse(prefix.isEmpty)
-            XCTAssertEqual(host, GatewayRouter.rank(hosts, prefix: prefix, first: "").first, "A long prompt is sent to its prefix's replica.")
-        }
+        XCTAssertGreaterThan(picked.count, 1, "Other requests are not all sent to one host.")
     }
 
     func testAnUpgradeIsRefusedBeforeTheCatalogIsRead() async throws {
@@ -381,11 +366,11 @@ final class GatewayRouterTests: XCTestCase {
 
     func testEnsureVerifiedTriesReplicasInTheModelsOrder() async throws {
         let harness = Harness()
-        harness.failing = ["d.example"]
+        harness.failing = ["a.example"]
         let router = try harness.router()
         let verification = try await router.ensureVerified(model: "m")
         XCTAssertEqual(verification.verifiedFacts?.configRepo, "tinfoilsh/model-repo")
-        XCTAssertEqual(harness.replicas.map(\.replica.host), ["d.example", "b.example"])
+        XCTAssertEqual(harness.replicas.map(\.replica.host), ["a.example", "b.example"], "The hosts are tried in the order of the model's entry.")
         XCTAssertTrue(harness.sealedTo.isEmpty, "Verifying sends nothing.")
     }
 
@@ -414,7 +399,7 @@ final class GatewayRouterTests: XCTestCase {
         }
         XCTAssertEqual(harness.forwarded.map(\.url?.absoluteString), ["https://gw.example/v1/models", "https://gw.example/mount/openai/v1/models?limit=2"])
         for sent in harness.forwarded {
-            XCTAssertEqual(sent.allHTTPHeaderFields, ["Authorization": "Bearer one"], "Nothing is added: no model, prefix or seal header.")
+            XCTAssertEqual(sent.allHTTPHeaderFields, ["Authorization": "Bearer one"], "Nothing is added: no model, hints or seal header.")
         }
         XCTAssertEqual(harness.catalogReads, 0)
         XCTAssertTrue(harness.replicas.isEmpty, "No replica is selected or verified.")
@@ -490,8 +475,8 @@ final class GatewayRouterTests: XCTestCase {
     func testAPinnedModelIsVerifiedAgainstItsPin() async throws {
         let harness = Harness()
         let router = try harness.router(pins: ["m": ("tinfoilsh/model-repo@v2", nil)])
-        _ = try await router.open(chat(prefix: "m"))
-        XCTAssertEqual(harness.replicas.first?.replica, GatewayRouter.Replica(host: "d.example", reference: "tinfoilsh/model-repo@v2", pinnedModel: "m"))
+        _ = try await router.open(chat())
+        XCTAssertEqual(harness.replicas.first.map { [$0.replica.reference, $0.replica.pinnedModel] }, ["tinfoilsh/model-repo@v2", "m"])
         let current = await router.replicaVerifications
         XCTAssertEqual(current.first?.pinnedModel, "m")
     }
@@ -547,7 +532,7 @@ final class GatewayRouterTests: XCTestCase {
                 return $0.message == #"model "m": expected repository "tinfoilsh/expected", gateway offered "tinfoilsh/model-repo""#
             }
             return false
-        }) { try await router.open(self.chat(prefix: "m")) }
+        }) { try await router.open(self.chat()) }
         XCTAssertTrue(harness.replicas.isEmpty)
     }
 
@@ -677,14 +662,14 @@ final class GatewayRouterTests: XCTestCase {
     func testAClosedRouterRefusesAndClosesItsReplicas() async throws {
         let harness = Harness()
         let router = try harness.router()
-        _ = try await router.open(chat(prefix: "m"))
+        _ = try await router.open(chat())
         let reads = harness.catalogReads
 
         await router.close()
 
         XCTAssertTrue(harness.replicas.allSatisfy(\.closed))
         let closed = { (error: TinfoilError) in error.message == "the client is closed" }
-        await assertError(closed) { try await router.open(self.chat(prefix: "m")) }
+        await assertError(closed) { try await router.open(self.chat()) }
         await assertError(closed) { try await router.open(self.modelList()) }
         await assertError(closed) { try await router.ensureVerified(model: "m") }
         await assertError(closed) { try await router.reverify(model: "m") }

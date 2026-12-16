@@ -20,9 +20,8 @@ final class GatewayReverifyTests: XCTestCase {
         private(set) var router: GatewayRouter!
 
         init() throws {
-            let order = GatewayRouter.rank(hosts, prefix: "m", first: "")
-            first = order[0]
-            second = order[1]
+            first = hosts[0]
+            second = hosts[1]
             let base = URL(string: "https://gw.example/")!
             let clock = self.clock
             let attestor = Attestor(verifier: FakeVerifier(now: { clock.now }), fetch: { url in
