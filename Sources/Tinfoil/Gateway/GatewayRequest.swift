@@ -339,6 +339,24 @@ struct JSONObjectMembers {
         raw(name).flatMap { try? JSONSerialization.jsonObject(with: $0, options: .fragmentsAllowed) as? String }
     }
 
+    /// Whether the object has more than one member named name
+    func repeats(_ name: String) -> Bool {
+        all.filter { $0.key == name }.count > 1
+    }
+
+    /// The object with each member that values names set to its value there,
+    /// and those that the object lacks added at the end, in the order of
+    /// values. Every other member keeps its key and value as written.
+    func setting(_ values: [(name: String, value: Data)]) -> Data {
+        var written = all.map { member in
+            Data(bytes[member.rawKey]) + Data(":".utf8) + (values.first { $0.name == member.key }?.value ?? Data(bytes[member.value]))
+        }
+        for (name, value) in values where !all.contains(where: { $0.key == name }) {
+            written.append(Data("\"\(name)\":".utf8) + value)
+        }
+        return Data("{".utf8) + Data(written.joined(separator: Data(",".utf8))) + Data("}".utf8)
+    }
+
     /// The object without any member named removed, and with every member
     /// named set given value, or one added at the end. Every other member
     /// keeps its key and value as written.

@@ -32,8 +32,8 @@ final class EnclaveConnection: Sendable {
     var pin: Pin { handle.pin }
 
     let handle: EnclaveHandle
-    /// The prompt-cache secret injected into eligible request bodies, already
-    /// resolved; empty injects none.
+    /// The prompt-cache secret that eligible request bodies are scoped by,
+    /// already resolved; empty scopes none.
     let userCacheSecret: String
     /// The EHBP sessions, sealing to one shared verified key; nil in TLS mode.
     let ehbp: EHBPChannel?
@@ -265,7 +265,7 @@ final class EnclaveConnection: Sendable {
         return (body, response)
     }
 
-    /// The request with the client's prompt-cache secret added to its body
+    /// The request with its body scoped by the client's prompt-cache secret
     /// where it applies
     private func provisioned(_ request: URLRequest) -> URLRequest {
         var provisioned = request

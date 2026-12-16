@@ -179,6 +179,13 @@ final class UserCacheSecretTests: XCTestCase {
 
     // MARK: - Injection
 
+    // What a body is sent with under each root secret
+    private static let derived = [
+        "s1": (secret: "4shQV3YecUOjkBTv9mHCoZKy0Sz46fwuHnp5q3pgksU", salt: "sKI1BZZFVQhk6TZOce4K-8CtceVy_l4kraCsCKIy0Yc"),
+        "client-level": (secret: "XgDuBfDS57rbdc35Cm4dQ4tapfnikYuzJzrnC3HicuY", salt: "9BWeOoH7k3hTgCuv22657rUFAXRW5QtKvoqh59iDSxQ"),
+        "end-user-7": (secret: "T1aAirm078YkkydDp_LNSi72nr8drxC5LmwN4TIl_YE", salt: "nk7kJpQNOPIoZluPayz2e2PooDPUNiFj6YpEioGpPBI"),
+    ]
+
     private func postRequest(path: String, body: String?) -> URLRequest {
         var request = URLRequest(url: URL(string: "https://enclave.example.com\(path)")!)
         request.httpMethod = "POST"
@@ -189,6 +196,14 @@ final class UserCacheSecretTests: XCTestCase {
         return request
     }
 
+    /// The body that a chat request with raw as its body is sent with under
+    /// the client-level secret
+    private func provisioned(_ raw: String, clientSecret: String = "s1") throws -> String {
+        var headers: [String: String] = [:]
+        let request = postRequest(path: "/v1/chat/completions", body: raw)
+        return String(decoding: try XCTUnwrap(UserCacheSecret.provision(request: request, headers: &headers, clientSecret: clientSecret)), as: UTF8.self)
+    }
+
     func testInjectsOnEligiblePaths() throws {
         let paths = [
             "/v1/chat/completions",
@@ -197,6 +212,7 @@ final class UserCacheSecretTests: XCTestCase {
             "/api/v1/chat/completions", // proxy base URL with a path prefix
             "/chat/completions", // custom base URL without a /v1 root
         ]
+        let derived = try XCTUnwrap(Self.derived["s1"])
         for path in paths {
             let raw = #"{"model":"m"}"#
             let request = postRequest(path: path, body: raw)
@@ -206,9 +222,11 @@ final class UserCacheSecretTests: XCTestCase {
                 UserCacheSecret.provision(request: request, headers: &headers, clientSecret: "s1"),
                 "expected a body for \(path)"
             )
-            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-            XCTAssertEqual(object["model"] as? String, "m")
-            XCTAssertEqual(object[UserCacheSecret.bodyField] as? String, "s1", "expected injection on \(path)")
+            XCTAssertEqual(
+                String(decoding: body, as: UTF8.self),
+                #"{"model":"m","user_cache_secret":"\#(derived.secret)","cache_salt":"\#(derived.salt)"}"#,
+                "expected the derived secret and salt on \(path), and not the secret itself"
+            )
 
             // Length metadata must describe the injected bytes: the sealing
             // client frames and encrypts exactly what we hand it, so a stale
@@ -243,31 +261,33 @@ final class UserCacheSecretTests: XCTestCase {
         )
     }
 
-    func testNeverClobbersNonEmptyExistingField() {
-        let bodies = [
-            #"{"model":"m","user_cache_secret":"end-user-7"}"#,        // explicit per-request secret
-            #"{"model":"m","user_cache_secre\u0074":"end-user-7"}"#, // escaped spelling of the same key
-        ]
-        for raw in bodies {
-            let request = postRequest(path: "/v1/chat/completions", body: raw)
-            var headers: [String: String] = [:]
-            XCTAssertEqual(
-                UserCacheSecret.provision(request: request, headers: &headers, clientSecret: "client-level"),
-                Data(raw.utf8),
-                "a body that already carries the field must pass through byte-identical"
-            )
-        }
+    /// A body's own non-empty secret is its root secret: the body is sent
+    /// with the values derived from it, in the caller's place and under the
+    /// caller's spelling of the name.
+    func testABodysSecretIsItsRootSecret() throws {
+        let derived = try XCTUnwrap(Self.derived["end-user-7"])
+        XCTAssertEqual(
+            try provisioned(#"{"model":"m","user_cache_secret":"end-user-7"}"#, clientSecret: "client-level"),
+            #"{"model":"m","user_cache_secret":"\#(derived.secret)","cache_salt":"\#(derived.salt)"}"#
+        )
+        XCTAssertEqual(
+            try provisioned(#"{"user_cache_secret":"end-user-7","model":"m"}"#, clientSecret: "client-level"),
+            #"{"user_cache_secret":"\#(derived.secret)","model":"m","cache_salt":"\#(derived.salt)"}"#
+        )
     }
 
-    func testReplacesEmptyExistingField() throws {
+    /// A caller's secret that is empty or no string, and a caller's salt,
+    /// are replaced by the values derived from the client-level secret.
+    func testReplacesWhatTheCallerSetOtherwise() throws {
+        let derived = try XCTUnwrap(Self.derived["client-level"])
         let cases = [
             (
                 #"{"large":9007199254740993,"user_cache_secret":"","nested":{"value":1}}  "#,
-                #"{"large":9007199254740993,"user_cache_secret":"client-level","nested":{"value":1}}  "#
+                #"{"large":9007199254740993,"user_cache_secret":"\#(derived.secret)","nested":{"value":1},"cache_salt":"\#(derived.salt)"}"#
             ),
             (
-                #"{"user_cache_secre\u0074":""}"#,
-                #"{"user_cache_secre\u0074":"client-level"}"#
+                #"{"user_cache_secret":7,"cache_salt":"a caller's"}"#,
+                #"{"user_cache_secret":"\#(derived.secret)","cache_salt":"\#(derived.salt)"}"#
             ),
         ]
         for (raw, expected) in cases {
@@ -285,7 +305,7 @@ final class UserCacheSecretTests: XCTestCase {
     func testDuplicateDecodedExistingFieldsForwardedUntouched() {
         let keys = [
             #""user_cache_secret""#,
-            #""user_cache_secre\u0074""#,
+            #""user_cache_secret""#,
         ]
         let values = [
             #""""#,
@@ -368,46 +388,23 @@ final class UserCacheSecretTests: XCTestCase {
         // Trailing whitespace is not trailing data: strict JSON parsers
         // accept it, so the injection must too — clients routinely end
         // bodies with \n.
-        let request = postRequest(path: "/v1/chat/completions", body: "{\"model\":\"m\"}\n\t ")
-        var headers: [String: String] = [:]
-        let body = try XCTUnwrap(UserCacheSecret.provision(request: request, headers: &headers, clientSecret: "s1"))
-
-        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-        XCTAssertEqual(object[UserCacheSecret.bodyField] as? String, "s1")
-        XCTAssertTrue(
-            String(decoding: body, as: UTF8.self).hasSuffix("}\n\t "),
-            "the caller's whitespace framing must be preserved"
+        let derived = try XCTUnwrap(Self.derived["s1"])
+        XCTAssertEqual(
+            try provisioned("{\"model\":\"m\"}\n\t "),
+            #"{"model":"m","user_cache_secret":"\#(derived.secret)","cache_salt":"\#(derived.salt)"}"#
         )
     }
 
     func testPreservesNumberPrecision() throws {
         // 2^53+1 is not representable as a Double; a decode/re-encode cycle
         // that goes through floating point would corrupt it.
-        let request = postRequest(path: "/v1/chat/completions", body: #"{"model":"m","seed":9007199254740993}"#)
-        var headers: [String: String] = [:]
-        let body = try XCTUnwrap(UserCacheSecret.provision(request: request, headers: &headers, clientSecret: "s1"))
-
-        let text = String(decoding: body, as: UTF8.self)
-        XCTAssertTrue(text.contains(#""seed":9007199254740993"#), "seed must survive injection intact: \(text)")
-        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-        XCTAssertEqual(object[UserCacheSecret.bodyField] as? String, "s1")
-    }
-
-    func testEscapesSecretWhenSplicing() throws {
-        // A caller-supplied secret is spliced into JSON source text, so any
-        // JSON-significant characters in it must be escaped.
-        let hostile = #"s1"},"x":"\"#
-        let injected = try XCTUnwrap(UserCacheSecret.inject(into: Data(#"{"model":"m"}"#.utf8), secret: hostile))
-        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: injected) as? [String: Any])
-        XCTAssertEqual(object[UserCacheSecret.bodyField] as? String, hostile)
-        XCTAssertEqual(object.count, 2)
+        let text = try provisioned(#"{"model":"m","seed":9007199254740993,"ratio":1.50e0}"#)
+        XCTAssertTrue(text.hasPrefix(#"{"model":"m","seed":9007199254740993,"ratio":1.50e0,"user_cache_secret":""#), "numbers must survive injection as written: \(text)")
     }
 
     func testInjectsIntoEmptyObject() throws {
-        let injected = try XCTUnwrap(UserCacheSecret.inject(into: Data("{}".utf8), secret: "s1"))
-        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: injected) as? [String: Any])
-        XCTAssertEqual(object[UserCacheSecret.bodyField] as? String, "s1")
-        XCTAssertEqual(object.count, 1)
+        let derived = try XCTUnwrap(Self.derived["s1"])
+        XCTAssertEqual(try provisioned("{}"), #"{"user_cache_secret":"\#(derived.secret)","cache_salt":"\#(derived.salt)"}"#)
     }
 
     func testUnsupportedJSONForwardedUntouched() {
@@ -432,20 +429,17 @@ final class UserCacheSecretTests: XCTestCase {
 
     func testBracesInsideStringsDoNotConfuseInjection() throws {
         let raw = #"{"a":"} \" { not the end","b":[1,2]}"#
-        let injected = try XCTUnwrap(UserCacheSecret.inject(into: Data(raw.utf8), secret: "s1"))
-        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: injected) as? [String: Any])
-        XCTAssertEqual(object["a"] as? String, #"} " { not the end"#)
-        XCTAssertEqual(object[UserCacheSecret.bodyField] as? String, "s1")
-        XCTAssertEqual(object.count, 3)
+        let derived = try XCTUnwrap(Self.derived["s1"])
+        XCTAssertEqual(try provisioned(raw), String(raw.dropLast()) + #","user_cache_secret":"\#(derived.secret)","cache_salt":"\#(derived.salt)"}"#)
     }
 
     // MARK: - End to end through the real client machinery
 
     /// Drives the real Client client (OpenAI SDK -> EHBP session) against
     /// a local server holding the matching HPKE private key, pinning that the
-    /// client-level secret rides inside the sealed body exactly as the SDK
-    /// builds it — and that a per-request field set via `ChatQuery.extraBody`
-    /// wins over the client-level secret.
+    /// values derived from the client-level secret ride inside the sealed
+    /// body exactly as the SDK builds it — and that a per-request field set
+    /// via `ChatQuery.extraBody` wins over the client-level secret.
     func testEndToEndThroughTinfoilClient() async throws {
         let privateKey = Curve25519.KeyAgreement.PrivateKey()
         let server = LocalTestServer()
@@ -468,7 +462,8 @@ final class UserCacheSecretTests: XCTestCase {
             userCacheSecret: "client-level"
         )
 
-        // The client-level secret arrives inside the encrypted body.
+        // The secret derived from the client-level one arrives inside the
+        // encrypted body.
         let query = ChatQuery(
             messages: [.user(.init(content: .string("hi")))],
             model: "m"
@@ -480,8 +475,10 @@ final class UserCacheSecretTests: XCTestCase {
 
         var body = try decryptedRequestBody(from: server, privateKey: privateKey)
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let clientLevel = try XCTUnwrap(Self.derived["client-level"])
         XCTAssertEqual(server.requestStore.lastRequest?.path, "/v1/chat/completions")
-        XCTAssertEqual(object[UserCacheSecret.bodyField] as? String, "client-level")
+        XCTAssertEqual(object[UserCacheSecret.bodyField] as? String, clientLevel.secret)
+        XCTAssertEqual(object[UserCacheSecret.saltField] as? String, clientLevel.salt)
         XCTAssertEqual(object["model"] as? String, "m")
 
         // The streaming session seals the same injected body.
@@ -500,7 +497,7 @@ final class UserCacheSecretTests: XCTestCase {
 
         body = try decryptedRequestBody(from: server, privateKey: privateKey)
         object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-        XCTAssertEqual(object[UserCacheSecret.bodyField] as? String, "client-level")
+        XCTAssertEqual(object[UserCacheSecret.bodyField] as? String, clientLevel.secret)
 
         // A per-request field set through the public API wins over the
         // client-level secret.
@@ -519,7 +516,7 @@ final class UserCacheSecretTests: XCTestCase {
         object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
         XCTAssertEqual(
             object[UserCacheSecret.bodyField] as? String,
-            "end-user-7",
+            Self.derived["end-user-7"]?.secret,
             "a per-request field must win over the client-level secret"
         )
     }
