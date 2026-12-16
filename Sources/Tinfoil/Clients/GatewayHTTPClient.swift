@@ -23,7 +23,8 @@ import FoundationNetworking
 /// before it seals anything, and follows the gateway when it names another
 /// replica for a request. The credential is no part of what it remembers a
 /// replica by. With the `catalog` option, the client selects among the
-/// catalog's hosts instead.
+/// catalog's hosts instead. Every request to the gateway carries the SDK's
+/// name and version in `Tinfoil-SDK` and `Tinfoil-SDK-Version`.
 ///
 /// When the gateway refuses to select a replica for a request, for example
 /// with `404` for a model that it does not serve or with `503` for one

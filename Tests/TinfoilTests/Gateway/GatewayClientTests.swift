@@ -540,6 +540,8 @@ final class GatewayClientTests: XCTestCase {
         XCTAssertEqual(sent.map(\.url?.absoluteString), ["https://gw.example/mount/v1/models", "https://gw.example/mount/openai/v1/models?limit=2"])
         for request in sent {
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer key")
+            XCTAssertEqual(request.value(forHTTPHeaderField: DocumentFetcher.sdkNameHeader), TinfoilConstants.sdkName)
+            XCTAssertEqual(request.value(forHTTPHeaderField: DocumentFetcher.sdkVersionHeader), TinfoilConstants.sdkVersion)
             let names = Set((request.allHTTPHeaderFields ?? [:]).keys.map { $0.lowercased() })
             XCTAssertTrue(names.allSatisfy { !$0.hasPrefix("x-tinfoil-") && !$0.hasPrefix("ehbp-") }, "Nothing is routed or sealed: \(names)")
         }

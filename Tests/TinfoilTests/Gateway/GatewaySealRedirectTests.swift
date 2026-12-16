@@ -147,8 +147,8 @@ final class GatewaySealRedirectTests: XCTestCase {
 
     /// A request that the gateway routes to another replica is sealed again
     /// to that replica and sent whole to the same URL, over real connections:
-    /// each request names the replica that it is sealed to, and none asks
-    /// for leave to send its body.
+    /// each request names the replica that it is sealed to and the SDK that
+    /// sent it, and none asks for leave to send its body.
     func testAReroutedRequestIsSealedAgainAndSentWhole() async throws {
         let gateway = ReroutingGateway(stale: "first.example", selected: "next.example")
         try gateway.start()
@@ -201,6 +201,8 @@ final class GatewaySealRedirectTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(exchange.contentLength, Self.bodyBytes)
             XCTAssertEqual(exchange.bodyBytes, exchange.contentLength, "The body is sent whole.")
             XCTAssertNil(exchange.headers["expect"], "The client asks for no leave to send its body.")
+            XCTAssertEqual(exchange.headers[DocumentFetcher.sdkNameHeader.lowercased()], TinfoilConstants.sdkName)
+            XCTAssertEqual(exchange.headers[DocumentFetcher.sdkVersionHeader.lowercased()], TinfoilConstants.sdkVersion)
         }
         await router.close()
     }

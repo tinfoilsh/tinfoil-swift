@@ -399,7 +399,10 @@ final class GatewayRouterTests: XCTestCase {
         }
         XCTAssertEqual(harness.forwarded.map(\.url?.absoluteString), ["https://gw.example/v1/models", "https://gw.example/mount/openai/v1/models?limit=2"])
         for sent in harness.forwarded {
-            XCTAssertEqual(sent.allHTTPHeaderFields, ["Authorization": "Bearer one"], "Nothing is added: no model, hints or seal header.")
+            XCTAssertEqual(sent.value(forHTTPHeaderField: "Authorization"), "Bearer one")
+            XCTAssertEqual(sent.value(forHTTPHeaderField: DocumentFetcher.sdkNameHeader), TinfoilConstants.sdkName)
+            XCTAssertEqual(sent.value(forHTTPHeaderField: DocumentFetcher.sdkVersionHeader), TinfoilConstants.sdkVersion)
+            XCTAssertEqual(sent.allHTTPHeaderFields?.count, 3, "Nothing else is added: no model, hints or seal header.")
         }
         XCTAssertEqual(harness.catalogReads, 0)
         XCTAssertTrue(harness.replicas.isEmpty, "No replica is selected or verified.")

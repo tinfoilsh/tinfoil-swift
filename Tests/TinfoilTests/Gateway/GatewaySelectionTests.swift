@@ -301,7 +301,7 @@ final class GatewaySelectionTests: XCTestCase {
 
     /// The gateway is asked with the model that the body names, the
     /// request's credential and the cache hints that the request is sent
-    /// with.
+    /// with, and a request to a replica carries the SDK's name and version.
     func testTheGatewayIsAskedWithTheRequestsModelCredentialAndHints() async throws {
         let gateway = try SelectingGateway("first", secret: "test-secret")
         let body = #"{"model":"m","prompt_cache_key":"spec","messages":[{"role":"user","content":"hello"}]}"#
@@ -310,6 +310,7 @@ final class GatewaySelectionTests: XCTestCase {
         request.httpBody = Data(body.utf8)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer test-api-key", forHTTPHeaderField: "Authorization")
+        request.setValue("a caller's", forHTTPHeaderField: DocumentFetcher.sdkNameHeader)
         _ = try await gateway.router.open(request)
 
         let sent = try XCTUnwrap(gateway.sent.first)
@@ -318,6 +319,8 @@ final class GatewaySelectionTests: XCTestCase {
         XCTAssertEqual(gateway.asked, [Asked(caller: caller("Bearer test-api-key", hints: hints), exclude: [])])
         XCTAssertEqual(sent.value(forHTTPHeaderField: GatewayRequest.sealHeader), "first")
         XCTAssertEqual(sent.value(forHTTPHeaderField: GatewayRequest.modelHeader), Self.model)
+        XCTAssertEqual(sent.value(forHTTPHeaderField: DocumentFetcher.sdkNameHeader), TinfoilConstants.sdkName, "The SDK names itself, whatever the caller set.")
+        XCTAssertEqual(sent.value(forHTTPHeaderField: DocumentFetcher.sdkVersionHeader), TinfoilConstants.sdkVersion)
         XCTAssertNil(sent.value(forHTTPHeaderField: "Expect"), "The client asks for no leave to send its body.")
 
         // A later turn of the conversation has the same hints but for the
@@ -525,7 +528,11 @@ final class GatewaySelectionTests: XCTestCase {
         let response = try await gateway.router.open(request)
         XCTAssertEqual(response.response.statusCode, 200)
         XCTAssertEqual(gateway.forwarded.map(\.url?.absoluteString), ["https://gw.example/v1/models"])
-        XCTAssertEqual(gateway.forwarded.first?.allHTTPHeaderFields, ["Authorization": "Bearer one"])
+        let forwarded = try XCTUnwrap(gateway.forwarded.first)
+        XCTAssertEqual(forwarded.value(forHTTPHeaderField: "Authorization"), "Bearer one")
+        XCTAssertEqual(forwarded.value(forHTTPHeaderField: DocumentFetcher.sdkNameHeader), TinfoilConstants.sdkName)
+        XCTAssertEqual(forwarded.value(forHTTPHeaderField: DocumentFetcher.sdkVersionHeader), TinfoilConstants.sdkVersion)
+        XCTAssertEqual(forwarded.allHTTPHeaderFields?.count, 3, "Nothing is added but the SDK's name and version.")
         XCTAssertTrue(gateway.asked.isEmpty, "The gateway is asked for no replica.")
         XCTAssertTrue(gateway.sent.isEmpty)
     }

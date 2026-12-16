@@ -464,6 +464,9 @@ actor GatewayRouter {
         try refuseUnsealedTraffic(request)
         var resolved = request
         resolved.url = try EnclaveConnection.resolve(request.url, against: baseURL, for: "the gateway")
+        // Every request to the gateway tells it the SDK's name and version.
+        resolved.setValue(TinfoilConstants.sdkName, forHTTPHeaderField: DocumentFetcher.sdkNameHeader)
+        resolved.setValue(TinfoilConstants.sdkVersion, forHTTPHeaderField: DocumentFetcher.sdkVersionHeader)
         if GatewayRequest.listsModels(resolved) {
             return try await forward(resolved)
         }
