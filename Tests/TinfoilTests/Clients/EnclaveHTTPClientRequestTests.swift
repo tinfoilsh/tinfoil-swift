@@ -101,7 +101,9 @@ final class EnclaveHTTPClientRequestTests: XCTestCase {
         XCTAssertEqual(log.sent.first?.request.url?.absoluteString, "https://enclave.example/api/v1/models")
     }
 
-    func testTheCacheSecretIsInjectedOverPinnedTLS() async throws {
+    /// Over pinned TLS too, the body carries the secret and the salt that
+    /// are derived from the client's secret, and not the secret.
+    func testTheDerivedCacheSecretIsInjectedOverPinnedTLS() async throws {
         let log = SendLog()
         let client = try client(network: approving(), log: log, userCacheSecret: "client-level")
         var request = URLRequest(url: URL(string: "/v1/chat/completions")!)
@@ -111,8 +113,10 @@ final class EnclaveHTTPClientRequestTests: XCTestCase {
         _ = try await client.data(for: request)
 
         let body = try XCTUnwrap(log.sent.first?.request.httpBody)
-        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-        XCTAssertEqual(json["user_cache_secret"] as? String, "client-level")
+        XCTAssertEqual(
+            String(decoding: body, as: UTF8.self),
+            #"{"model":"m","user_cache_secret":"XgDuBfDS57rbdc35Cm4dQ4tapfnikYuzJzrnC3HicuY","cache_salt":"9BWeOoH7k3hTgCuv22657rUFAXRW5QtKvoqh59iDSxQ"}"#
+        )
     }
 
     func testRequestKeepsMethodHeadersAndBody() async throws {
